@@ -143,6 +143,9 @@ window that cannot fit a comfortable pair uses continuous scroll automatically.
 Page numbers are the shared coordinate: switching modes and following outline,
 search, or link destinations lands at the start of that page, and while
 scrolling the title and progress report the page at the top of the viewport.
+`first_page`/`last_page` walk the outline hierarchy: the first press goes to
+the current node's edge, and further presses climb to the parent node and then
+the document edge.
 Continuous scroll is a sliding page window rather than a sequence of page
 jumps: the rendered window prefetches in the direction of travel, input that
 runs past it is replayed when new pages arrive, the viewport never snaps back

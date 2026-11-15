@@ -44,7 +44,6 @@ pub enum Command {
     },
     NextPage,
     PrevPage,
-    FirstPage,
     LastPage,
     GotoPage(usize),
     /// Slide the scroll window around an anchor page without treating it as a
@@ -206,13 +205,6 @@ fn run(
             Command::PrevPage => {
                 if let Some(engine) = engine.as_mut() {
                     if engine.prev_page() {
-                        render_and_send(engine, &proxy);
-                    }
-                }
-            }
-            Command::FirstPage => {
-                if let Some(engine) = engine.as_mut() {
-                    if engine.first_page() {
                         render_and_send(engine, &proxy);
                     }
                 }

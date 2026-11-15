@@ -920,14 +920,6 @@ impl RenderEngine {
         true
     }
 
-    pub fn first_page(&mut self) -> bool {
-        if self.page == 0 {
-            return false;
-        }
-        self.page = 0;
-        true
-    }
-
     pub fn last_page(&mut self) -> bool {
         let Some(count) = self.page_count else {
             return false;

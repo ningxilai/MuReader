@@ -1698,26 +1698,60 @@ impl App {
         }
     }
 
+    /// Jump to the first page of the current outline node. When the reading
+    /// position is already there, climb to the parent node and try again, so
+    /// repeated presses walk out of nested chapters to the document start.
     fn first_page(&mut self) {
-        self.finish_animation();
-        self.pending_turn = None;
-        self.clear_scroll_recenter();
-        if self.scroll_mode() {
-            self.scroll_to_page_start(1);
-        }
-        self.send(Command::FirstPage);
+        let page = self.reading_page();
+        let visible = self.edge_visible_pages();
+        // `run_action` lands an in-flight turn before this runs, so even when
+        // the edge is already on screen the page command must be re-sent to
+        // keep that turn from carrying the reader past it.
+        let target = outline_edge_target(
+            &self.outline,
+            page,
+            self.page_count,
+            OutlineEdge::First,
+            visible,
+        )
+        .unwrap_or(1);
+        self.goto_page(target);
     }
 
+    /// Mirror of `first_page` for the last page of the current outline node.
     fn last_page(&mut self) {
-        self.finish_animation();
-        self.pending_turn = None;
-        self.clear_scroll_recenter();
-        if self.scroll_mode() {
-            if let Some(count) = self.page_count {
-                self.scroll_to_page_start(count);
+        let page = self.reading_page();
+        let visible = self.edge_visible_pages();
+        match outline_edge_target(
+            &self.outline,
+            page,
+            self.page_count,
+            OutlineEdge::Last,
+            visible,
+        ) {
+            Some(target) => self.goto_page(target),
+            // Without a known page count the outline cannot bound the last
+            // node; keep the worker's document-level command as a fallback.
+            None if self.page_count.is_none() => {
+                self.finish_animation();
+                self.pending_turn = None;
+                self.clear_scroll_recenter();
+                self.send(Command::LastPage);
             }
+            // Already on the document's last spread. Re-send the current page
+            // for the same reason as `first_page`.
+            None => self.goto_page(page),
         }
-        self.send(Command::LastPage);
+    }
+
+    /// Pages the paged layout shows at once. Scroll mode has one reading
+    /// position (the page at the top), even when more pages are visible below.
+    fn edge_visible_pages(&self) -> usize {
+        if self.scroll_mode() {
+            1
+        } else {
+            self.visible_page_count().max(1)
+        }
     }
 
     fn goto_page(&mut self, page: usize) {
@@ -4407,6 +4441,121 @@ fn outline_entry_for_page(outline: &[OutlineEntry], page: usize) -> Option<usize
         .rposition(|entry| matches!(entry.page, Some(entry_page) if entry_page <= page))
 }
 
+/// Which edge of an outline node a first/last-page jump targets.
+#[derive(Clone, Copy)]
+enum OutlineEdge {
+    First,
+    Last,
+}
+
+/// Parent of an outline entry: the nearest earlier entry one level up.
+fn outline_parent_index(outline: &[OutlineEntry], index: usize) -> Option<usize> {
+    let depth = outline.get(index)?.depth;
+    outline[..index]
+        .iter()
+        .rposition(|entry| entry.depth < depth)
+}
+
+/// First page of the node at `index`. A node without its own destination
+/// starts where its first descendant starts.
+fn outline_node_first_page(outline: &[OutlineEntry], index: usize) -> Option<usize> {
+    let entry = outline.get(index)?;
+    entry.page.or_else(|| {
+        outline[index + 1..]
+            .iter()
+            .take_while(|candidate| candidate.depth > entry.depth)
+            .find_map(|candidate| candidate.page)
+    })
+}
+
+/// First page of the node that follows `index`'s subtree, if the outline has
+/// one. Nodes without a destination defer to the next destination in document
+/// order, so the boundary still advances.
+fn outline_next_node_first_page(outline: &[OutlineEntry], index: usize) -> Option<usize> {
+    let depth = outline.get(index)?.depth;
+    let rest = &outline[index + 1..];
+    let next = rest.iter().position(|entry| entry.depth <= depth)?;
+    let next = index + 1 + next;
+    outline_node_first_page(outline, next)
+        .or_else(|| outline[next + 1..].iter().find_map(|entry| entry.page))
+}
+
+/// Last page of the node at `index`, inclusive. The node owns pages up to the
+/// page before the next node starts, or to the end of the document.
+fn outline_node_last_page(
+    outline: &[OutlineEntry],
+    index: usize,
+    page_count: usize,
+) -> Option<usize> {
+    let first = outline_node_first_page(outline, index)?.min(page_count);
+    let last = match outline_next_node_first_page(outline, index) {
+        Some(next) => next.saturating_sub(1),
+        None => page_count,
+    };
+    Some(last.min(page_count).max(first))
+}
+
+/// Page to focus for a first/last-page jump at `page`.
+///
+/// The jump targets the current outline node. If the page is already at that
+/// node's edge, it climbs to the parent and repeats, so one press walks past
+/// every nested node whose edge is already on screen. `visible_pages` is the
+/// number of pages the paged layout shows at once; scroll mode passes 1
+/// because only the top page is the reading position.
+fn outline_edge_target(
+    outline: &[OutlineEntry],
+    page: usize,
+    page_count: Option<usize>,
+    edge: OutlineEdge,
+    visible_pages: usize,
+) -> Option<usize> {
+    let visible_pages = visible_pages.max(1);
+    let visible_last = page.saturating_add(visible_pages - 1);
+    let mut index = outline_entry_for_page(outline, page);
+    while let Some(current) = index {
+        match edge {
+            OutlineEdge::First => {
+                if let Some(first) = outline_node_first_page(outline, current) {
+                    if page > first {
+                        return Some(first);
+                    }
+                }
+            }
+            OutlineEdge::Last => {
+                if let Some(last) =
+                    page_count.and_then(|count| outline_node_last_page(outline, current, count))
+                {
+                    if visible_last < last {
+                        let first = outline_node_first_page(outline, current).unwrap_or(page);
+                        // In a spread, focus the page before the node's last
+                        // page so the spread ends on it.
+                        return Some(if visible_pages > 1 {
+                            last.saturating_sub(1).max(first)
+                        } else {
+                            last
+                        });
+                    }
+                }
+            }
+        }
+        index = outline_parent_index(outline, current);
+    }
+    match edge {
+        OutlineEdge::First => (page > 1).then_some(1),
+        OutlineEdge::Last => {
+            let count = page_count?;
+            if visible_last >= count {
+                return None;
+            }
+            Some(if visible_pages > 1 {
+                count.saturating_sub(1).max(1)
+            } else {
+                count
+            })
+        }
+    }
+}
+
 /// Entry to highlight when the outline opens. Pages before the first chapter
 /// select the first chapter, whose own page is then the navigation target.
 fn outline_selection_for_page(outline: &[OutlineEntry], page: usize) -> usize {
@@ -5271,6 +5420,129 @@ mod tests {
             outline_target_page(&outline, 99, Some(origin), Some(105)),
             None
         );
+    }
+
+    fn nested_outline_entries() -> Vec<OutlineEntry> {
+        vec![
+            OutlineEntry {
+                title: "part a".to_string(),
+                page: Some(1),
+                depth: 0,
+            },
+            OutlineEntry {
+                title: "chapter 1".to_string(),
+                page: Some(1),
+                depth: 1,
+            },
+            OutlineEntry {
+                title: "section 1.1".to_string(),
+                page: Some(3),
+                depth: 2,
+            },
+            OutlineEntry {
+                title: "section 1.2".to_string(),
+                page: Some(8),
+                depth: 2,
+            },
+            OutlineEntry {
+                title: "chapter 2".to_string(),
+                page: Some(12),
+                depth: 1,
+            },
+            OutlineEntry {
+                title: "part b".to_string(),
+                page: Some(20),
+                depth: 0,
+            },
+            OutlineEntry {
+                title: "chapter 3".to_string(),
+                page: Some(20),
+                depth: 1,
+            },
+        ]
+    }
+
+    #[test]
+    fn outline_node_edges_follow_the_hierarchy() {
+        let outline = nested_outline_entries();
+        assert_eq!(outline_parent_index(&outline, 0), None);
+        assert_eq!(outline_parent_index(&outline, 1), Some(0));
+        assert_eq!(outline_parent_index(&outline, 2), Some(1));
+        assert_eq!(outline_parent_index(&outline, 4), Some(0));
+        assert_eq!(outline_parent_index(&outline, 6), Some(5));
+
+        assert_eq!(outline_node_first_page(&outline, 0), Some(1));
+        assert_eq!(outline_node_last_page(&outline, 0, 30), Some(19));
+        assert_eq!(outline_node_last_page(&outline, 1, 30), Some(11));
+        assert_eq!(outline_node_last_page(&outline, 2, 30), Some(7));
+        assert_eq!(outline_node_last_page(&outline, 4, 30), Some(19));
+        assert_eq!(outline_node_last_page(&outline, 5, 30), Some(30));
+    }
+
+    #[test]
+    fn first_page_walks_out_of_nested_nodes() {
+        let outline = nested_outline_entries();
+        let first = |page, visible| {
+            outline_edge_target(&outline, page, Some(30), OutlineEdge::First, visible)
+        };
+        assert_eq!(first(5, 1), Some(3));
+        assert_eq!(first(3, 1), Some(1));
+        assert_eq!(first(1, 1), None);
+        assert_eq!(first(12, 1), Some(1));
+        // Part B and chapter 3 share page 20, so both edges are already on
+        // screen and the jump continues to the document start.
+        assert_eq!(first(20, 1), Some(1));
+        assert_eq!(first(2, 2), Some(1));
+    }
+
+    #[test]
+    fn last_page_walks_out_of_nested_nodes() {
+        let outline = nested_outline_entries();
+        let last = |page, visible| {
+            outline_edge_target(&outline, page, Some(30), OutlineEdge::Last, visible)
+        };
+        assert_eq!(last(5, 1), Some(7));
+        assert_eq!(last(7, 1), Some(11));
+        assert_eq!(last(11, 1), Some(19));
+        assert_eq!(last(19, 1), Some(30));
+        assert_eq!(last(30, 1), None);
+
+        // In a spread the node's last page can already be the second visible
+        // page, which counts as being at the edge.
+        assert_eq!(last(5, 2), Some(6));
+        assert_eq!(last(6, 2), Some(10));
+        assert_eq!(last(10, 2), Some(18));
+        assert_eq!(last(18, 2), Some(29));
+        assert_eq!(last(29, 2), None);
+    }
+
+    #[test]
+    fn outline_nodes_without_pages_use_the_next_destination() {
+        let outline = vec![
+            OutlineEntry {
+                title: "part".to_string(),
+                page: None,
+                depth: 0,
+            },
+            OutlineEntry {
+                title: "chapter".to_string(),
+                page: Some(4),
+                depth: 1,
+            },
+            OutlineEntry {
+                title: "next part".to_string(),
+                page: None,
+                depth: 0,
+            },
+            OutlineEntry {
+                title: "next chapter".to_string(),
+                page: Some(10),
+                depth: 1,
+            },
+        ];
+        assert_eq!(outline_node_first_page(&outline, 0), Some(4));
+        assert_eq!(outline_node_last_page(&outline, 0, 20), Some(9));
+        assert_eq!(outline_node_first_page(&outline, 2), Some(10));
     }
 
     #[test]
