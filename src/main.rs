@@ -1698,48 +1698,36 @@ impl App {
         }
     }
 
-    /// Jump to the first page of the current outline node. When the reading
-    /// position is already there, climb to the parent node and try again, so
-    /// repeated presses walk out of nested chapters to the document start.
     fn first_page(&mut self) {
-        let page = self.reading_page();
-        let visible = self.edge_visible_pages();
-        // `run_action` lands an in-flight turn before this runs, so even when
-        // the edge is already on screen the page command must be re-sent to
-        // keep that turn from carrying the reader past it.
-        let target = outline_edge_target(
-            &self.outline,
-            page,
-            self.page_count,
-            OutlineEdge::First,
-            visible,
-        )
-        .unwrap_or(1);
-        self.goto_page(target);
+        self.jump_to_edge(Edge::FIRST);
     }
 
-    /// Mirror of `first_page` for the last page of the current outline node.
     fn last_page(&mut self) {
+        self.jump_to_edge(Edge::LAST);
+    }
+
+    /// Shared first/last-page state machine.
+    ///
+    /// Every outline node exposes a first and a last edge. The reading
+    /// position marks the edges it already occupies; a jump to a free edge
+    /// lands on it, while a jump to an occupied edge climbs to the parent and
+    /// repeats. That single rule covers the middle of a node, its two edges,
+    /// and every enclosing node.
+    fn jump_to_edge(&mut self, edge: Edge) {
         let page = self.reading_page();
         let visible = self.edge_visible_pages();
-        match outline_edge_target(
-            &self.outline,
-            page,
-            self.page_count,
-            OutlineEdge::Last,
-            visible,
-        ) {
+        match outline_edge_target(&self.outline, page, self.page_count, edge, visible) {
             Some(target) => self.goto_page(target),
             // Without a known page count the outline cannot bound the last
             // node; keep the worker's document-level command as a fallback.
-            None if self.page_count.is_none() => {
+            None if edge == Edge::LAST && self.page_count.is_none() => {
                 self.finish_animation();
                 self.pending_turn = None;
                 self.clear_scroll_recenter();
                 self.send(Command::LastPage);
             }
-            // Already on the document's last spread. Re-send the current page
-            // for the same reason as `first_page`.
+            // Already on the document edge. Re-send the current page so a turn
+            // that `run_action` just landed cannot carry the reader past it.
             None => self.goto_page(page),
         }
     }
@@ -4441,11 +4429,67 @@ fn outline_entry_for_page(outline: &[OutlineEntry], page: usize) -> Option<usize
         .rposition(|entry| matches!(entry.page, Some(entry_page) if entry_page <= page))
 }
 
-/// Which edge of an outline node a first/last-page jump targets.
+/// Bitmask state machine for navigating the edges of nested page ranges.
+///
+/// The same model applies to any hierarchy whose nodes have a first and last
+/// item: outline chapters, search result groups, or the document itself.
+///
+/// One edge of a node. The values double as state bits: a reading position
+/// already on an edge sets that bit, and a jump tests it with `&`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Edge(u8);
+
+impl Edge {
+    const FIRST: Self = Self(1 << 0);
+    const LAST: Self = Self(1 << 1);
+
+    const fn bit(self) -> u8 {
+        self.0
+    }
+}
+
+/// Bit set of the edges the reading position already occupies.
+#[derive(Clone, Copy, Default)]
+struct EdgeState(u8);
+
+impl EdgeState {
+    fn at(page: usize, visible_last: usize, range: PageRange) -> Self {
+        let mut bits = 0;
+        if page <= range.first {
+            bits |= Edge::FIRST.bit();
+        }
+        if visible_last >= range.last {
+            bits |= Edge::LAST.bit();
+        }
+        Self(bits)
+    }
+
+    /// A jump to an occupied edge has no room left inside the node, so it
+    /// climbs to the parent. A free edge is the target.
+    fn occupied(self, edge: Edge) -> bool {
+        self.0 & edge.bit() != 0
+    }
+}
+
+/// Inclusive page range of one hierarchical node.
 #[derive(Clone, Copy)]
-enum OutlineEdge {
-    First,
-    Last,
+struct PageRange {
+    first: usize,
+    last: usize,
+}
+
+impl PageRange {
+    /// Page to focus so `edge` lands in view. A spread shows two pages, so its
+    /// last edge is the second page: focus the page before it.
+    fn focus(self, edge: Edge, visible_pages: usize) -> usize {
+        if edge == Edge::FIRST {
+            self.first
+        } else if visible_pages > 1 {
+            self.last.saturating_sub(1).max(self.first)
+        } else {
+            self.last
+        }
+    }
 }
 
 /// Parent of an outline entry: the nearest earlier entry one level up.
@@ -4480,79 +4524,66 @@ fn outline_next_node_first_page(outline: &[OutlineEntry], index: usize) -> Optio
         .or_else(|| outline[next + 1..].iter().find_map(|entry| entry.page))
 }
 
-/// Last page of the node at `index`, inclusive. The node owns pages up to the
+/// Inclusive page range of the node at `index`. The node owns pages up to the
 /// page before the next node starts, or to the end of the document.
-fn outline_node_last_page(
+fn outline_node_range(
     outline: &[OutlineEntry],
     index: usize,
     page_count: usize,
-) -> Option<usize> {
+) -> Option<PageRange> {
     let first = outline_node_first_page(outline, index)?.min(page_count);
     let last = match outline_next_node_first_page(outline, index) {
         Some(next) => next.saturating_sub(1),
         None => page_count,
     };
-    Some(last.min(page_count).max(first))
+    Some(PageRange {
+        first,
+        last: last.min(page_count).max(first),
+    })
 }
 
-/// Page to focus for a first/last-page jump at `page`.
+/// Page to focus for a jump to `edge` at `page`.
 ///
-/// The jump targets the current outline node. If the page is already at that
-/// node's edge, it climbs to the parent and repeats, so one press walks past
-/// every nested node whose edge is already on screen. `visible_pages` is the
-/// number of pages the paged layout shows at once; scroll mode passes 1
-/// because only the top page is the reading position.
+/// The outline is a chain of nested page ranges. The reading position sets the
+/// bits of the edges it already occupies; a jump to a free bit lands on that
+/// edge, and a jump to an occupied bit climbs to the parent range and repeats.
+/// The document itself is the final range.
+///
+/// `visible_pages` is the number of pages the paged layout shows at once;
+/// scroll mode passes 1 because only the top page is the reading position.
 fn outline_edge_target(
     outline: &[OutlineEntry],
     page: usize,
     page_count: Option<usize>,
-    edge: OutlineEdge,
+    edge: Edge,
     visible_pages: usize,
 ) -> Option<usize> {
     let visible_pages = visible_pages.max(1);
     let visible_last = page.saturating_add(visible_pages - 1);
+    // A first-page jump never needs the real document length: bounding the
+    // last node at `page` still decides whether its first edge is occupied.
+    let count = if edge == Edge::FIRST {
+        page_count.unwrap_or(page.max(1)).max(1)
+    } else {
+        page_count?.max(1)
+    };
     let mut index = outline_entry_for_page(outline, page);
     while let Some(current) = index {
-        match edge {
-            OutlineEdge::First => {
-                if let Some(first) = outline_node_first_page(outline, current) {
-                    if page > first {
-                        return Some(first);
-                    }
-                }
-            }
-            OutlineEdge::Last => {
-                if let Some(last) =
-                    page_count.and_then(|count| outline_node_last_page(outline, current, count))
-                {
-                    if visible_last < last {
-                        let first = outline_node_first_page(outline, current).unwrap_or(page);
-                        // In a spread, focus the page before the node's last
-                        // page so the spread ends on it.
-                        return Some(if visible_pages > 1 {
-                            last.saturating_sub(1).max(first)
-                        } else {
-                            last
-                        });
-                    }
-                }
+        if let Some(range) = outline_node_range(outline, current, count) {
+            if !EdgeState::at(page, visible_last, range).occupied(edge) {
+                return Some(range.focus(edge, visible_pages));
             }
         }
         index = outline_parent_index(outline, current);
     }
-    match edge {
-        OutlineEdge::First => (page > 1).then_some(1),
-        OutlineEdge::Last => {
-            let count = page_count?;
-            if visible_last >= count {
-                return None;
-            }
-            Some(if visible_pages > 1 {
-                count.saturating_sub(1).max(1)
-            } else {
-                count
-            })
-        }
+    let root = PageRange {
+        first: 1,
+        last: count,
+    };
+    if EdgeState::at(page, visible_last, root).occupied(edge) {
+        None
+    } else {
+        Some(root.focus(edge, visible_pages))
     }
 }
 
@@ -5471,21 +5502,44 @@ mod tests {
         assert_eq!(outline_parent_index(&outline, 4), Some(0));
         assert_eq!(outline_parent_index(&outline, 6), Some(5));
 
+        let range = |index| {
+            let range = outline_node_range(&outline, index, 30).unwrap();
+            (range.first, range.last)
+        };
         assert_eq!(outline_node_first_page(&outline, 0), Some(1));
-        assert_eq!(outline_node_last_page(&outline, 0, 30), Some(19));
-        assert_eq!(outline_node_last_page(&outline, 1, 30), Some(11));
-        assert_eq!(outline_node_last_page(&outline, 2, 30), Some(7));
-        assert_eq!(outline_node_last_page(&outline, 4, 30), Some(19));
-        assert_eq!(outline_node_last_page(&outline, 5, 30), Some(30));
+        assert_eq!(range(0), (1, 19));
+        assert_eq!(range(1), (1, 11));
+        assert_eq!(range(2), (3, 7));
+        assert_eq!(range(4), (12, 19));
+        assert_eq!(range(5), (20, 30));
+    }
+
+    #[test]
+    fn edge_state_uses_bits_for_occupied_edges() {
+        let range = PageRange { first: 3, last: 7 };
+        assert_eq!(EdgeState::at(5, 5, range).0, 0);
+        assert!(EdgeState::at(3, 3, range).occupied(Edge::FIRST));
+        assert!(!EdgeState::at(3, 3, range).occupied(Edge::LAST));
+        assert!(EdgeState::at(7, 7, range).occupied(Edge::LAST));
+        assert!(!EdgeState::at(7, 7, range).occupied(Edge::FIRST));
+
+        // A one-page node occupies both bits, so either jump climbs instead of
+        // stopping on the same page.
+        let single = PageRange { first: 5, last: 5 };
+        let state = EdgeState::at(5, 5, single);
+        assert!(state.occupied(Edge::FIRST));
+        assert!(state.occupied(Edge::LAST));
     }
 
     #[test]
     fn first_page_walks_out_of_nested_nodes() {
         let outline = nested_outline_entries();
-        let first = |page, visible| {
-            outline_edge_target(&outline, page, Some(30), OutlineEdge::First, visible)
-        };
+        let first =
+            |page, visible| outline_edge_target(&outline, page, Some(30), Edge::FIRST, visible);
         assert_eq!(first(5, 1), Some(3));
+        // At the node's last page, first-page jumps back into the same node.
+        assert_eq!(first(7, 1), Some(3));
+        // At the node's first page, first-page climbs to the parent.
         assert_eq!(first(3, 1), Some(1));
         assert_eq!(first(1, 1), None);
         assert_eq!(first(12, 1), Some(1));
@@ -5498,10 +5552,12 @@ mod tests {
     #[test]
     fn last_page_walks_out_of_nested_nodes() {
         let outline = nested_outline_entries();
-        let last = |page, visible| {
-            outline_edge_target(&outline, page, Some(30), OutlineEdge::Last, visible)
-        };
+        let last =
+            |page, visible| outline_edge_target(&outline, page, Some(30), Edge::LAST, visible);
         assert_eq!(last(5, 1), Some(7));
+        // At the node's first page, last-page jumps into the same node.
+        assert_eq!(last(3, 1), Some(7));
+        // At the node's last page, last-page climbs to the parent.
         assert_eq!(last(7, 1), Some(11));
         assert_eq!(last(11, 1), Some(19));
         assert_eq!(last(19, 1), Some(30));
@@ -5541,7 +5597,8 @@ mod tests {
             },
         ];
         assert_eq!(outline_node_first_page(&outline, 0), Some(4));
-        assert_eq!(outline_node_last_page(&outline, 0, 20), Some(9));
+        let range = outline_node_range(&outline, 0, 20).unwrap();
+        assert_eq!((range.first, range.last), (4, 9));
         assert_eq!(outline_node_first_page(&outline, 2), Some(10));
     }
 
