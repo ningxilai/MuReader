@@ -17,6 +17,10 @@
 //! geometry follow that reported layout, so they always agree with the bitmap
 //! on screen. Scroll mode is a continuous roll and never turns pages from a
 //! scroll gesture; spread mode is paged and ignores pixel scrolling.
+//!
+//! Animation timing lives in [`animation`]: this module samples a timeline and
+//! applies the result to geometry, hit-testing, and worker commands. The GPU is
+//! a compositor only; it draws the frame it is handed and never owns a clock.
 
 // Keep the document, renderer, input, and progress paths free of unsafe code.
 // The platform modules below opt out individually because they wrap FFI.
@@ -24,6 +28,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod activation;
+mod animation;
 mod book_color;
 mod clipboard;
 mod config;
@@ -48,6 +53,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use activation::Activation;
+use animation::{ScrollGlide, Timeline, Tween};
 use clipboard::{ClipboardHandle, ClipboardNotice};
 use config::Config;
 use document::{
@@ -103,20 +109,6 @@ const OUTLINE_PREVIEW_MAX_PIXELS: u64 = 4_000_000;
 /// Fallback for the one-line step, used until the first strip reports the
 /// line spacing the document's CSS asks for.
 const SCROLL_LINE_PIXELS: f32 = 60.0;
-/// CSSOM View leaves the smooth-scroll curve to the user agent (`scroll-behavior:
-/// smooth`). The tail is a deformed Torricelli trumpet rather than an
-/// exponential: the remaining distance is the horn's finite "volume", so it
-/// falls as `1 / (1 + t/tau)^2`. The first pixels appear immediately, but the
-/// long, thin tail keeps the moving text inside the eye's tracking range and
-/// avoids the abrupt stop that would pull attention away from the page. The
-/// time constant is shorter than the old exponential one because the horn's
-/// tail is longer, keeping the felt duration similar.
-const SCROLL_GLIDE_TAU: f32 = 0.02;
-/// Cap the glide speed so a full-screen step glides instead of teleporting.
-/// Keeping this below a fast flick also keeps moving glyphs legible.
-const SCROLL_GLIDE_MAX_SPEED: f32 = 2400.0;
-/// Finish a glide once less than this many bitmap pixels remain.
-const SCROLL_GLIDE_SNAP: f32 = 0.5;
 /// A horizontal trackpad swipe in paged mode must travel this many pixels
 /// before it turns a page. Vertical wheel and trackpad motion is ignored
 /// there: a paged spread has nothing to scroll, so only a deliberate sideways
@@ -453,7 +445,7 @@ impl NavigationHistory {
 }
 
 struct SpreadAnimation {
-    started: Instant,
+    timeline: Timeline,
     from: f32,
     to: f32,
     /// Width of the destination spread in bitmap pixels. The cross-fade only
@@ -462,38 +454,10 @@ struct SpreadAnimation {
     /// Bitmap revision the offsets were computed against. A resize can install
     /// a differently scaled strip while the turn is still running.
     page_revision: u64,
-    /// Eased progress, 0 at the old spread and 1 at the new one.
+    /// Eased progress sampled for this frame, 0 at the old spread and 1 at the
+    /// new one. The cross-fade reads the same value the geometry used.
     progress: f32,
-    duration: Duration,
     command: TurnDirection,
-}
-
-/// In-flight smooth scroll for key and wheel steps.
-///
-/// Only the distance left to travel is stored, not absolute coordinates: a
-/// recenter may slide the rendered window and rebase its offsets mid-glide,
-/// while each frame still applies a relative delta to the current position.
-/// `total` is the starting distance of the current horn curve; the next
-/// remainder is derived from `remaining / total`, so the curve stays
-/// incremental and needs no elapsed-time clock.
-struct ScrollGlide {
-    remaining: f32,
-    total: f32,
-    last: Instant,
-}
-
-/// In-flight smooth centering for the outline.
-///
-/// Unlike the document scroll glide this keeps an absolute destination: the
-/// outline window is re-rendered around the selection, so relative deltas
-/// would not describe the next frame. The destination is always inside the
-/// cached bitmap, which lets every frame reuse the same texture.
-#[derive(Clone, Copy)]
-struct OutlineGlide {
-    started: Instant,
-    from: f32,
-    to: f32,
-    duration: Duration,
 }
 
 /// Page turn requested by a horizontal paged-mode swipe.
@@ -698,7 +662,7 @@ struct App {
     pending_turn: Option<TurnDirection>,
     animation: Option<SpreadAnimation>,
     scroll_glide: Option<ScrollGlide>,
-    outline_glide: Option<OutlineGlide>,
+    outline_glide: Option<Tween>,
     progress: ProgressStore,
     /// Pages visited by following a link or an outline entry. Normal page
     /// turns do not create history entries; Back/Forward move between
@@ -1346,77 +1310,35 @@ impl App {
         if !self.scroll_mode() || !delta.is_finite() || delta == 0.0 {
             return;
         }
-        // Extend the running curve without rebasing its clock: the distance
-        // added now is consumed by the next frame over that frame's real
-        // elapsed time, so key auto-repeat keeps a steady rate.
         match self.scroll_glide.as_mut() {
-            Some(glide) => {
-                glide.remaining += delta;
-                glide.total = glide.total.max(glide.remaining.abs());
-            }
-            None => {
-                self.scroll_glide = Some(ScrollGlide {
-                    remaining: delta,
-                    total: delta.abs(),
-                    last: Instant::now(),
-                });
-            }
+            Some(glide) => glide.add(delta),
+            None => self.scroll_glide = Some(ScrollGlide::new(delta)),
         }
         self.request_redraw();
     }
 
-    /// Advance the smooth scroll by one frame. The bitmap position is applied
-    /// as a relative delta, so a prefetched window can recenter underneath the
-    /// glide without losing the visual position.
+    /// Advance the smooth scroll by one frame.
     ///
-    /// The curve is spent against the existing preload buffer: each frame
-    /// reads how far the rendered strip can still move, and inertia is capped
-    /// to that distance and to one viewport height. A recenter therefore never
-    /// carries a stale overshoot into the new window.
+    /// The animation module owns the curve and decides when it is spent; this
+    /// method only reports how far the rendered strip can still move and
+    /// applies the resulting delta. The bitmap position is relative, so a
+    /// prefetched window can recenter underneath the glide without losing the
+    /// visual position.
     fn tick_scroll_glide(&mut self) {
-        let Some(glide) = self.scroll_glide.as_ref() else {
+        let Some(direction) = self.scroll_glide.as_ref().map(ScrollGlide::direction) else {
             return;
         };
-        let direction = glide.remaining.signum();
-        if direction == 0.0 {
-            self.scroll_glide = None;
-            return;
-        }
         let (_, viewport_h) = self.viewport();
         let available = self.scroll_buffer_remaining(direction);
-        if available <= 0.0 {
-            // The rendered window ends here. Stop instead of banking motion
-            // for a strip that has not arrived yet.
-            self.scroll_glide = None;
-            return;
-        }
-        let now = Instant::now();
         let Some(glide) = self.scroll_glide.as_mut() else {
             return;
         };
-        let dt = now
-            .saturating_duration_since(glide.last)
-            .as_secs_f32()
-            .clamp(0.0, 0.05);
-        glide.last = now;
-        if dt <= 0.0 {
-            return;
-        }
-        let (remaining, total) =
-            clamp_glide_to_window(glide.remaining, glide.total, available, viewport_h as f32);
-        if remaining == 0.0 {
-            self.scroll_glide = None;
-            return;
-        }
-        glide.remaining = remaining;
-        glide.total = total;
-        let (step, remaining) = glide_frame(glide.remaining, glide.total, dt);
-        glide.remaining = remaining;
-        if remaining == 0.0 {
+        let frame = glide.advance(Instant::now(), available, viewport_h as f32);
+        if frame.done {
             self.scroll_glide = None;
         }
-        if step != 0.0 {
-            self.scroll_document(step);
+        if frame.delta != 0.0 {
+            self.scroll_document(frame.delta);
         }
     }
 
@@ -1532,12 +1454,7 @@ impl App {
             self.request_redraw();
             return;
         }
-        self.outline_glide = Some(OutlineGlide {
-            started: Instant::now(),
-            from,
-            to: target,
-            duration: OUTLINE_GLIDE_DURATION,
-        });
+        self.outline_glide = Some(Tween::new(from, target, OUTLINE_GLIDE_DURATION));
         self.ensure_outline_window();
         self.request_redraw();
     }
@@ -1575,14 +1492,13 @@ impl App {
         let Some(glide) = self.outline_glide else {
             return;
         };
-        let elapsed = glide.started.elapsed();
-        if elapsed >= glide.duration {
-            self.outline_scroll = glide.to;
-            self.outline_glide = None;
-            return;
+        match glide.sample(Instant::now()) {
+            Some(scroll) => self.outline_scroll = scroll,
+            None => {
+                self.outline_scroll = glide.target();
+                self.outline_glide = None;
+            }
         }
-        let t = elapsed.as_secs_f32() / glide.duration.as_secs_f32();
-        self.outline_scroll = glide.from + (glide.to - glide.from) * outline_glide_ease(t);
     }
 
     fn close_outline(&mut self) {
@@ -3499,13 +3415,12 @@ impl App {
         let to = self.offset_for_index(target_index);
         let to_width = self.width_for_index(target_index);
         self.animation = Some(SpreadAnimation {
-            started: Instant::now(),
+            timeline: Timeline::new(self.page_turn_duration),
             from,
             to,
             to_width,
             page_revision: self.page_revision,
             progress: 0.0,
-            duration: self.page_turn_duration,
             command: direction,
         });
         self.request_redraw();
@@ -3582,24 +3497,21 @@ impl App {
             }
             return;
         }
+        // Sample the shared timeline first: `None` means the turn is over, so
+        // land it on the exact destination instead of extrapolating.
+        let now = Instant::now();
+        let Some(eased) = self
+            .animation
+            .as_ref()
+            .and_then(|animation| animation.timeline.progress(now))
+        else {
+            self.finish_animation();
+            return;
+        };
         // Read this before taking the mutable borrow below.
         let crossfade = self.crossfade_ready();
         let Some(animation) = self.animation.as_mut() else {
             return;
-        };
-        let elapsed = animation.started.elapsed();
-        let duration = animation.duration;
-        if elapsed >= duration {
-            self.finish_animation();
-            return;
-        }
-        let t = elapsed.as_secs_f32() / duration.as_secs_f32();
-        // Kindle-like ease-in-out: a gentle start, a short glide, and a
-        // gentle landing rather than the abrupt ease-out of a key repeat.
-        let eased = if t < 0.5 {
-            4.0 * t.powi(3)
-        } else {
-            1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
         };
         animation.progress = eased;
         if crossfade {
@@ -4569,17 +4481,6 @@ fn outline_window_covers(
     content_top >= top && content_bottom <= bottom
 }
 
-/// Ease-in-out curve for the outline centering glide, matching the page turn:
-/// a gentle start, a short glide, and a gentle landing.
-fn outline_glide_ease(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        4.0 * t.powi(3)
-    } else {
-        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-    }
-}
-
 /// Decide whether the outline actually needs a new bitmap window. The
 /// returned window covers the viewport plus a margin, so even a window taller
 /// than the old fixed 256-row request settles after one round trip.
@@ -4886,57 +4787,6 @@ fn page_offsets_end(offsets: &[u32], heights: &[u32], index: usize) -> u32 {
     let offset = offsets.get(index).copied().unwrap_or(0);
     let height = heights.get(index).copied().unwrap_or(0);
     offset.saturating_add(height)
-}
-
-/// Keep an in-flight glide inside the rendered window.
-///
-/// `available` is the distance the preloaded strip can still move and
-/// `viewport` is one screen; the smaller of the two is the inertial budget.
-/// A glide that asks for more is restarted from the budget so its first frame
-/// still responds immediately instead of arriving pre-aged.
-fn clamp_glide_to_window(remaining: f32, total: f32, available: f32, viewport: f32) -> (f32, f32) {
-    let limit = available.max(0.0).min(viewport.max(0.0));
-    if limit <= 0.0 {
-        return (0.0, 0.0);
-    }
-    if remaining.abs() > limit {
-        (remaining.signum() * limit, limit)
-    } else {
-        (remaining, total.abs().max(remaining.abs()))
-    }
-}
-
-/// One frame of the Torricelli-like scroll glide.
-///
-/// The remaining distance is the finite "volume" of a deformed Gabriel's horn:
-/// `remaining(t) = total / (1 + t / tau)^2`, whose cross-section (the velocity)
-/// falls as `1 / (1 + t / tau)^2`. This keeps the old ease-out's immediate
-/// first pixels and adds a longer, thinner tail, so the eye can follow the
-/// moving text instead of being caught by a hard stop. `total` is the
-/// starting distance of the current curve; deriving the next remainder from
-/// `remaining / total` keeps the frame computation incremental.
-///
-/// Returns the distance to apply this frame and the distance left afterwards.
-/// A speed cap keeps a large step (a screen or a page) from looking like a
-/// teleport on a slow frame, and the remainder snaps to zero so the glide
-/// always terminates.
-fn glide_frame(remaining: f32, total: f32, dt: f32) -> (f32, f32) {
-    if remaining == 0.0 || dt <= 0.0 {
-        return (0.0, remaining);
-    }
-    let direction = remaining.signum();
-    let distance = remaining.abs();
-    let total = total.abs().max(distance);
-    let elapsed = (total / distance).sqrt();
-    let next = total / (elapsed + dt / SCROLL_GLIDE_TAU).powi(2);
-    let max_step = SCROLL_GLIDE_MAX_SPEED * dt;
-    let mut step = (direction * (distance - next)).clamp(-max_step, max_step);
-    let mut rest = remaining - step;
-    if rest.abs() <= SCROLL_GLIDE_SNAP || rest.signum() != direction {
-        step += rest;
-        rest = 0.0;
-    }
-    (step, rest)
 }
 
 #[cfg(test)]
@@ -5691,19 +5541,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn outline_glide_eases_from_zero_to_one() {
-        assert!(close(outline_glide_ease(0.0), 0.0));
-        assert!(close(outline_glide_ease(1.0), 1.0));
-        assert!(close(outline_glide_ease(0.5), 0.5));
-        let mut previous = 0.0;
-        for step in 0..=20 {
-            let value = outline_glide_ease(step as f32 / 20.0);
-            assert!(value >= previous);
-            previous = value;
-        }
-    }
-
     fn outline_entries() -> Vec<OutlineEntry> {
         vec![
             OutlineEntry {
@@ -5998,65 +5835,6 @@ mod tests {
         assert!(resize_preview_done(Fit::None, false));
         assert!(resize_preview_done(Fit::Page, true));
         assert!(!resize_preview_done(Fit::Page, false));
-    }
-
-    #[test]
-    fn scroll_glide_moves_toward_the_target_and_snaps_to_rest() {
-        // A frame never overshoots and never reverses direction.
-        let (step, rest) = glide_frame(120.0, 120.0, 1.0 / 120.0);
-        assert!(step > 0.0 && step < 120.0);
-        assert!(rest > 0.0 && rest < 120.0);
-        assert!(close(step + rest, 120.0));
-
-        let (up, _) = glide_frame(-120.0, 120.0, 1.0 / 120.0);
-        assert!(close(up, -step));
-
-        // Torricelli tail: after one tau the horn's volume is 1/4, after two
-        // tau it is 1/9, and the thin tail outlives an exponential's. Keep the
-        // step below the speed cap so this measures the curve itself.
-        let (_, rest) = glide_frame(20.0, 20.0, SCROLL_GLIDE_TAU);
-        assert!(close(rest, 5.0));
-        let (_, rest) = glide_frame(20.0, 20.0, 2.0 * SCROLL_GLIDE_TAU);
-        assert!(close(rest, 20.0 / 9.0));
-        let (_, rest) = glide_frame(20.0, 20.0, 4.0 * SCROLL_GLIDE_TAU);
-        assert!(rest > 20.0 * (-4.0f32).exp());
-        // The speed cap keeps a big step from teleporting on a slow frame.
-        let (step, rest) = glide_frame(10_000.0, 10_000.0, 0.05);
-        assert!(step <= SCROLL_GLIDE_MAX_SPEED * 0.05 + 1.0e-3);
-        assert!(rest > 0.0);
-        // Repeated frames always terminate at exactly zero.
-        let mut remaining = 60.0;
-        for _ in 0..600 {
-            let (_, rest) = glide_frame(remaining, 60.0, 1.0 / 60.0);
-            remaining = rest;
-            if remaining == 0.0 {
-                break;
-            }
-        }
-        assert_eq!(remaining, 0.0);
-    }
-
-    #[test]
-    fn scroll_glide_is_spent_inside_the_preloaded_window() {
-        // A flick cannot leave the rendered strip or travel more than one
-        // screen, whichever is smaller.
-        let (remaining, total) = clamp_glide_to_window(3_000.0, 3_000.0, 5_000.0, 900.0);
-        assert!(close(remaining, 900.0));
-        assert!(close(total, 900.0));
-
-        let (remaining, total) = clamp_glide_to_window(3_000.0, 3_000.0, 400.0, 900.0);
-        assert!(close(remaining, 400.0));
-        assert!(close(total, 400.0));
-
-        // A glide already inside the budget keeps its curve and direction.
-        let (remaining, total) = clamp_glide_to_window(-300.0, 300.0, 400.0, 900.0);
-        assert!(close(remaining, -300.0));
-        assert!(close(total, 300.0));
-
-        // No rendered lookahead means no inertia.
-        let (remaining, total) = clamp_glide_to_window(300.0, 300.0, 0.0, 900.0);
-        assert_eq!(remaining, 0.0);
-        assert_eq!(total, 0.0);
     }
 
     #[test]

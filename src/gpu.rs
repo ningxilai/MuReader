@@ -5,6 +5,12 @@
 //! finished bitmaps as textures and draws them, together with the outline,
 //! command menu, prompt, highlights, and selection, as textured quads.
 //!
+//! The compositor has no clock. Every frame arrives as a [`DrawList`] whose
+//! positions, alpha values, and blur radii were already sampled from
+//! [`crate::animation`] by the UI thread; this module never advances or eases
+//! an animation. Timing changes therefore stay out of the shader, and rendering
+//! changes stay out of the animation code.
+//!
 //! The surface and textures deliberately use non-sRGB formats when the
 //! surface supports them. MuReader's existing overlay math blends the stored
 //! sRGB bytes directly; using non-sRGB targets keeps that arithmetic and the

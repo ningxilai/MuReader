@@ -44,7 +44,11 @@ provides page navigation, page/book search, outline, zoom, rotation, text
 selection/copy, and mouse-wheel scrolling. MuPDF rasterizes pages on the
 worker thread; the window uploads the finished bitmaps as textures and
 composites pages, highlights, selection, outline, menus, and prompts with
-wgpu.
+wgpu. Animation timing stays on the UI thread: `src/animation.rs` owns the
+clocks, easing curves, and glide distances, and the UI samples them once per
+frame. The GPU has no clock; it only composites the draw list it is handed, so
+a rendering change never touches timing code and a timing change never touches
+the shader.
 
 Navigation uses the table of contents MuPDF provides for PDF, EPUB, HTML,
 FB2, and other structured documents. Documents without a table of contents,
