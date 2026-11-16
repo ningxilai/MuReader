@@ -50,9 +50,12 @@ Navigation uses the table of contents MuPDF provides for PDF, EPUB, HTML,
 FB2, and other structured documents. Documents without a table of contents,
 including styleless plain-text sources, use a page-number outline.
 The outline panel takes a bounded share of the window (about 15%, clamped to
-232–360 px) so it stays usable on narrow and wide windows alike.
-Moving in the outline previews the highlighted page; Enter keeps it, and
-Escape restores the page that was visible before the outline opened.
+232–360 px) so it stays usable on narrow and wide windows alike. The list keeps
+its selection centered: a list shorter than the panel is centered as a whole,
+while a longer list centers the focused row and leaves blank space above the
+first rows and below the last ones. Moving in the outline previews the
+highlighted page; Enter keeps it, and Escape restores the page that was visible
+before the outline opened.
 
 Supported inputs depend on MuPDF: PDF, EPUB, MOBI, FB2, XPS/OXPS, CBZ, SVG,
 HTML, Office formats such as DOCX/XLSX/PPTX, and common images. `txt` and
@@ -417,6 +420,9 @@ and `M-h`, `Forward` to `M-Right` and `M-l`.
   shared prefix armed so repeated continuations need no retyping.
 - Loading a large document uses a larger, higher-contrast card and starts
   opening the file before GPU initialization completes.
+- Opening a document no longer rescales the first page. The window can settle
+  a few pixels away from its pre-map size, so a strip laid out for the old size
+  is discarded and the first frame uses the size the compositor actually gave.
 - Reworked the `:` command menu into a shortcut-driven action panel that keeps
   repeatable actions open and echoes the last action.
 - The `:` panel now reads the effective `[keys]` bindings, displays

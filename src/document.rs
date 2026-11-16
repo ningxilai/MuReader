@@ -465,6 +465,10 @@ pub struct RenderedPage {
     pub page_count: Option<usize>,
     pub scale: f32,
     pub fit: Fit,
+    /// Window viewport this strip was laid out for. The UI drops a strip whose
+    /// viewport no longer matches the window, so a resize that lands before the
+    /// first frame cannot rescale the text for one frame.
+    pub viewport: (u32, u32),
     pub rotation: u16,
     pub highlights: Vec<HighlightRect>,
     pub links: Vec<RenderedLink>,
@@ -2257,6 +2261,7 @@ impl RenderEngine {
             page_count: self.page_count,
             scale,
             fit: self.fit,
+            viewport: self.viewport,
             rotation: self.rotation,
             highlights: bitmap.highlights,
             links: bitmap.links,

@@ -1410,13 +1410,27 @@ impl App {
         self.request_redraw();
     }
 
-    fn outline_height(&self) -> f32 {
-        self.outline.len() as f32 * OUTLINE_ROW_HEIGHT as f32
+    /// Scroll offset that puts the selected row in the middle of the panel.
+    ///
+    /// A list shorter than the panel is centered as a whole. A taller list
+    /// centers the selected row, which leaves blank space above the first rows
+    /// and below the last ones instead of pinning the content to an edge.
+    fn outline_center_scroll(&self) -> f32 {
+        let (_, viewport_h) = self.viewport();
+        outline_centered_scroll(
+            self.outline.len(),
+            self.outline_selected,
+            viewport_h,
+            OUTLINE_ROW_HEIGHT,
+        )
     }
 
-    fn outline_max_scroll(&self) -> f32 {
+    /// Scroll range for manual wheel movement. Both ends stop once the first
+    /// or last row is centered, so the reader can reach the same blank margins
+    /// that focus-driven scrolling leaves above and below the list.
+    fn outline_scroll_bounds(&self) -> (f32, f32) {
         let (_, viewport_h) = self.viewport();
-        (self.outline_height() - viewport_h as f32).max(0.0)
+        outline_scroll_limits(self.outline.len(), viewport_h, OUTLINE_ROW_HEIGHT)
     }
 
     fn request_outline_window(&mut self, start: usize, count: usize) {
@@ -1484,17 +1498,8 @@ impl App {
         self.request_outline_window(start, count);
     }
 
-    fn ensure_outline_visible(&mut self) {
-        let (_, viewport_h) = self.viewport();
-        let row_height = OUTLINE_ROW_HEIGHT as f32;
-        let top = self.outline_selected as f32 * row_height;
-        let bottom = top + row_height;
-        if top < self.outline_scroll {
-            self.outline_scroll = top;
-        } else if bottom > self.outline_scroll + viewport_h as f32 {
-            self.outline_scroll = bottom - viewport_h as f32;
-        }
-        self.outline_scroll = self.outline_scroll.clamp(0.0, self.outline_max_scroll());
+    fn center_outline_selection(&mut self) {
+        self.outline_scroll = self.outline_center_scroll();
         self.ensure_outline_window();
     }
 
@@ -1523,7 +1528,7 @@ impl App {
             return;
         }
         self.outline_selected = index.min(self.outline.len() - 1);
-        self.ensure_outline_visible();
+        self.center_outline_selection();
         self.preview_outline_selection();
         self.update_title();
         self.request_redraw();
@@ -2307,7 +2312,7 @@ impl App {
         if self.outline_open {
             self.outline_requested = None;
             self.outline_bitmap_selected = None;
-            self.ensure_outline_visible();
+            self.center_outline_selection();
         }
         self.update_title();
         self.request_redraw();
@@ -2991,7 +2996,7 @@ impl App {
         // keeps the full-window viewport, so an active spread stays active and
         // no page re-render is queued.
         self.send_viewport();
-        self.ensure_outline_visible();
+        self.center_outline_selection();
         self.update_title();
         self.request_redraw();
     }
@@ -3354,6 +3359,20 @@ impl App {
     }
 
     fn handle_page(&mut self, page: RenderedPage) {
+        let window = self.viewport();
+        if page.viewport != window && page.fit == Fit::Page {
+            // The window settled on a different size after this strip was laid
+            // out (the first map often lands a few pixels off the requested
+            // size). Installing it would resize the text for one frame, so
+            // wait for a render that matches the window instead. An explicit
+            // zoom keeps the bitmap independent of the viewport, so it is
+            // installed as usual.
+            if self.last_viewport_sent != Some(window) {
+                self.send_viewport();
+            }
+            self.request_redraw();
+            return;
+        }
         self.pending_turn = None;
         self.install_page(page);
         if self.pending_layout_status {
@@ -3551,7 +3570,7 @@ impl App {
                         .unwrap_or_else(|| self.reading_page());
                     self.outline_origin_entry = outline_entry_for_page(&self.outline, origin_page);
                     self.outline_selected = outline_selection_for_page(&self.outline, origin_page);
-                    self.ensure_outline_visible();
+                    self.center_outline_selection();
                 }
                 self.update_title();
                 self.request_redraw();
@@ -3802,7 +3821,8 @@ impl App {
         };
         if self.outline_open {
             self.finish_animation();
-            self.outline_scroll = (self.outline_scroll - dy).clamp(0.0, self.outline_max_scroll());
+            let (min, max) = self.outline_scroll_bounds();
+            self.outline_scroll = (self.outline_scroll - dy).clamp(min, max);
             self.ensure_outline_window();
             self.request_redraw();
             return;
@@ -4284,23 +4304,41 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
+                // The first configure after mapping reports the size the worker
+                // was already told about. Treating it as a resize would switch
+                // on the preview path for one debounce interval and visibly
+                // rescale the text even though nothing moved.
+                if self.pending_viewport.is_none()
+                    && self.last_viewport_sent == Some((size.width, size.height))
+                {
+                    return;
+                }
                 self.finish_animation();
                 self.scroll_glide = None;
                 if let Some(menu) = self.command_menu.as_mut() {
                     menu.dirty = true;
                 }
-                if size.width > 0 && size.height > 0 {
-                    self.pending_zooms.clear();
-                    self.last_requested_scale = self.scale;
-                    self.schedule_viewport();
-                    self.clamp_scroll();
-                    // The outline width follows the window, so re-lay out its
-                    // rows while the resize is already being debounced.
-                    if self.outline_open {
-                        self.ensure_outline_window();
-                    }
-                    self.request_redraw();
+                if size.width == 0 || size.height == 0 {
+                    return;
                 }
+                self.pending_zooms.clear();
+                self.last_requested_scale = self.scale;
+                // Before the first page exists there is nothing to preview and
+                // the first render should use the size the compositor settled
+                // on, so skip the debounce.
+                if self.bitmap.is_none() {
+                    self.send_viewport();
+                } else {
+                    self.schedule_viewport();
+                }
+                self.clamp_scroll();
+                // The outline width follows the window, so re-center its
+                // selection and re-lay out its rows while the resize is
+                // already being debounced.
+                if self.outline_open {
+                    self.center_outline_selection();
+                }
+                self.request_redraw();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
@@ -4385,6 +4423,39 @@ fn scroll_menu_to_selection(menu: &mut CommandMenu, count: usize) {
     menu.scroll = menu.scroll.min(count.saturating_sub(rows));
     menu.rows = rows;
     menu.selected = selected;
+}
+
+/// Scroll offset that centers the selected outline row.
+///
+/// A list shorter than the viewport is centered as a whole. A taller list
+/// centers the selected row, which leaves blank space above the first rows and
+/// below the last ones instead of pinning the content to an edge.
+fn outline_centered_scroll(len: usize, selected: usize, viewport_h: u32, row_height: u32) -> f32 {
+    let viewport_h = viewport_h as f32;
+    let row_height = row_height.max(1) as f32;
+    let height = len as f32 * row_height;
+    if height <= viewport_h {
+        return -(viewport_h - height) / 2.0;
+    }
+    let selected = selected.min(len.saturating_sub(1)) as f32;
+    selected * row_height + row_height / 2.0 - viewport_h / 2.0
+}
+
+/// Scroll limits for manual wheel movement. Both ends stop once the first or
+/// last row is centered, so the reader can reach the same blank margins that
+/// focus-driven scrolling leaves above and below the list.
+fn outline_scroll_limits(len: usize, viewport_h: u32, row_height: u32) -> (f32, f32) {
+    let viewport_h = viewport_h as f32;
+    let row_height = row_height.max(1) as f32;
+    let height = len as f32 * row_height;
+    if height <= viewport_h {
+        let centered = -(viewport_h - height) / 2.0;
+        return (centered, centered);
+    }
+    (
+        row_height / 2.0 - viewport_h / 2.0,
+        height - row_height / 2.0 - viewport_h / 2.0,
+    )
 }
 
 /// Decide whether the outline actually needs a new bitmap window. The
@@ -5383,6 +5454,60 @@ mod tests {
             outline_window_request(10, 0.0, 900, OUTLINE_ROW_HEIGHT, start, count),
             None
         );
+    }
+
+    #[test]
+    fn short_outline_is_centered_as_a_whole() {
+        let row = OUTLINE_ROW_HEIGHT;
+        let viewport = 900;
+        let len = 5;
+        let height = len as f32 * row as f32;
+        let centered = -(viewport as f32 - height) / 2.0;
+        for selected in 0..len {
+            assert!(close(
+                outline_centered_scroll(len, selected, viewport, row),
+                centered
+            ));
+        }
+        // A short list cannot scroll; the wheel keeps it centered.
+        assert_eq!(
+            outline_scroll_limits(len, viewport, row),
+            (centered, centered)
+        );
+    }
+
+    #[test]
+    fn tall_outline_centers_the_selection_with_blank_edges() {
+        let row = OUTLINE_ROW_HEIGHT;
+        let viewport = 10 * row;
+        let len = 100;
+        let center = |selected: usize| {
+            selected as f32 * row as f32 + row as f32 / 2.0 - viewport as f32 / 2.0
+        };
+
+        // The first row can be centered, which leaves half a viewport blank
+        // above it instead of pinning the list to the top.
+        assert!(close(
+            outline_centered_scroll(len, 0, viewport, row),
+            center(0)
+        ));
+        assert!(outline_centered_scroll(len, 0, viewport, row) < 0.0);
+
+        assert!(close(
+            outline_centered_scroll(len, 50, viewport, row),
+            center(50)
+        ));
+
+        // The last row can be centered too, leaving blank space below.
+        let last = len - 1;
+        assert!(close(
+            outline_centered_scroll(len, last, viewport, row),
+            center(last)
+        ));
+        let (min, max) = outline_scroll_limits(len, viewport, row);
+        assert!(close(min, center(0)));
+        assert!(close(max, center(last)));
+        assert!(outline_centered_scroll(len, last, viewport, row) <= max);
     }
 
     fn outline_entries() -> Vec<OutlineEntry> {
