@@ -53,9 +53,10 @@ The outline panel takes a bounded share of the window (about 15%, clamped to
 232–360 px) so it stays usable on narrow and wide windows alike. The list keeps
 its selection centered: a list shorter than the panel is centered as a whole,
 while a longer list centers the focused row and leaves blank space above the
-first rows and below the last ones. Moving in the outline previews the
-highlighted page; Enter keeps it, and Escape restores the page that was visible
-before the outline opened.
+first rows and below the last ones. Re-centering glides for a short
+ease-in-out; the panel is already a texture, so each frame only moves its draw
+offset. Moving in the outline previews the highlighted page; Enter keeps it,
+and Escape restores the page that was visible before the outline opened.
 
 Supported inputs depend on MuPDF: PDF, EPUB, MOBI, FB2, XPS/OXPS, CBZ, SVG,
 HTML, Office formats such as DOCX/XLSX/PPTX, and common images. `txt` and
@@ -423,6 +424,9 @@ and `M-h`, `Forward` to `M-Right` and `M-l`.
 - Opening a document no longer rescales the first page. The window can settle
   a few pixels away from its pre-map size, so a strip laid out for the old size
   is discarded and the first frame uses the size the compositor actually gave.
+- Outline re-centering now glides instead of snapping. The panel is a texture,
+  so the animation only changes its draw offset and reuses the same GPU upload;
+  distant jumps still snap so the panel never animates through a blank window.
 - Reworked the `:` command menu into a shortcut-driven action panel that keeps
   repeatable actions open and echoes the last action.
 - The `:` panel now reads the effective `[keys]` bindings, displays

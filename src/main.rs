@@ -92,6 +92,10 @@ const MENU_KEY_COLUMN: u32 = 72;
 /// Wait for the outline selection to settle before previewing it. Without this
 /// debounce, holding an arrow key queues one full page render per row.
 const OUTLINE_PREVIEW_DELAY: Duration = Duration::from_millis(90);
+/// Short glide when the outline selection re-centers. The panel is a texture,
+/// so a frame only moves its draw offset; the GPU composites the same bitmap
+/// and nothing is re-rendered or re-uploaded.
+const OUTLINE_GLIDE_DURATION: Duration = Duration::from_millis(140);
 /// At an explicit zoom a page bitmap can be large. Skip live previews once it
 /// exceeds this many pixels so outline browsing cannot stall the UI on an
 /// expensive render/upload.
@@ -478,6 +482,20 @@ struct ScrollGlide {
     last: Instant,
 }
 
+/// In-flight smooth centering for the outline.
+///
+/// Unlike the document scroll glide this keeps an absolute destination: the
+/// outline window is re-rendered around the selection, so relative deltas
+/// would not describe the next frame. The destination is always inside the
+/// cached bitmap, which lets every frame reuse the same texture.
+#[derive(Clone, Copy)]
+struct OutlineGlide {
+    started: Instant,
+    from: f32,
+    to: f32,
+    duration: Duration,
+}
+
 /// Page turn requested by a horizontal paged-mode swipe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PagedSwipeStep {
@@ -680,6 +698,7 @@ struct App {
     pending_turn: Option<TurnDirection>,
     animation: Option<SpreadAnimation>,
     scroll_glide: Option<ScrollGlide>,
+    outline_glide: Option<OutlineGlide>,
     progress: ProgressStore,
     /// Pages visited by following a link or an outline entry. Normal page
     /// turns do not create history entries; Back/Forward move between
@@ -810,6 +829,7 @@ impl App {
             pending_turn: None,
             animation: None,
             scroll_glide: None,
+            outline_glide: None,
             progress,
             history: NavigationHistory::default(),
             recorded_page: None,
@@ -1498,13 +1518,76 @@ impl App {
         self.request_outline_window(start, count);
     }
 
+    /// Re-center the selected row, gliding when the destination is already
+    /// inside the cached bitmap. A jump past those rows snaps instead, so the
+    /// panel never animates through a blank texture while a new window is in
+    /// flight.
     fn center_outline_selection(&mut self) {
+        let target = self.outline_center_scroll();
+        let from = self.outline_scroll;
+        if (target - from).abs() < 0.5 || !self.outline_target_is_cached(target) {
+            self.outline_glide = None;
+            self.outline_scroll = target;
+            self.ensure_outline_window();
+            self.request_redraw();
+            return;
+        }
+        self.outline_glide = Some(OutlineGlide {
+            started: Instant::now(),
+            from,
+            to: target,
+            duration: OUTLINE_GLIDE_DURATION,
+        });
+        self.ensure_outline_window();
+        self.request_redraw();
+    }
+
+    /// Center immediately. Opening the panel and resizing the window should
+    /// land on the new geometry without a glide from a stale position.
+    fn snap_outline_selection(&mut self) {
+        self.outline_glide = None;
         self.outline_scroll = self.outline_center_scroll();
         self.ensure_outline_window();
     }
 
+    /// Whether the current outline texture can cover the rows that `scroll`
+    /// would show. Blank space at the ends is intentional, so only the
+    /// non-blank part of the viewport has to be inside the texture. Ordinary
+    /// arrow moves stay inside the cached margin and glide; Home/End jumps to a
+    /// distant row snap instead.
+    fn outline_target_is_cached(&self, scroll: f32) -> bool {
+        let Some(bitmap) = self.outline_bitmap.as_ref() else {
+            return false;
+        };
+        let (_, viewport_h) = self.viewport();
+        let rows = (bitmap.height as usize / OUTLINE_ROW_HEIGHT as usize).max(1);
+        outline_window_covers(
+            scroll,
+            viewport_h,
+            self.outline.len(),
+            OUTLINE_ROW_HEIGHT,
+            self.outline_bitmap_start,
+            rows,
+        )
+    }
+
+    fn tick_outline_glide(&mut self) {
+        let Some(glide) = self.outline_glide else {
+            return;
+        };
+        let elapsed = glide.started.elapsed();
+        if elapsed >= glide.duration {
+            self.outline_scroll = glide.to;
+            self.outline_glide = None;
+            return;
+        }
+        let t = elapsed.as_secs_f32() / glide.duration.as_secs_f32();
+        self.outline_scroll = glide.from + (glide.to - glide.from) * outline_glide_ease(t);
+    }
+
     fn close_outline(&mut self) {
         self.finish_animation();
+        self.outline_glide = None;
         self.outline_preview = None;
         // A preview may still be in flight, so restore the original page even
         // when `self.page` has not caught up yet.
@@ -2996,7 +3079,7 @@ impl App {
         // keeps the full-window viewport, so an active spread stays active and
         // no page re-render is queued.
         self.send_viewport();
-        self.center_outline_selection();
+        self.snap_outline_selection();
         self.update_title();
         self.request_redraw();
     }
@@ -3558,6 +3641,7 @@ impl App {
                 if self.outline.is_empty() {
                     if self.outline_open {
                         self.outline_open = false;
+                        self.outline_glide = None;
                         self.outline_preview = None;
                         self.outline_preview_origin = None;
                         self.outline_origin_entry = None;
@@ -3570,7 +3654,9 @@ impl App {
                         .unwrap_or_else(|| self.reading_page());
                     self.outline_origin_entry = outline_entry_for_page(&self.outline, origin_page);
                     self.outline_selected = outline_selection_for_page(&self.outline, origin_page);
-                    self.center_outline_selection();
+                    // The rows changed meaning with the new outline, so land
+                    // on the selection instead of gliding through old ones.
+                    self.snap_outline_selection();
                 }
                 self.update_title();
                 self.request_redraw();
@@ -3821,6 +3907,7 @@ impl App {
         };
         if self.outline_open {
             self.finish_animation();
+            self.outline_glide = None;
             let (min, max) = self.outline_scroll_bounds();
             self.outline_scroll = (self.outline_scroll - dy).clamp(min, max);
             self.ensure_outline_window();
@@ -3924,6 +4011,7 @@ impl App {
     fn draw(&mut self) {
         self.tick_scroll_glide();
         self.tick_animation();
+        self.tick_outline_glide();
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -4251,7 +4339,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.animation.is_some() || self.scroll_glide.is_some() {
+        if self.animation.is_some() || self.scroll_glide.is_some() || self.outline_glide.is_some() {
             self.request_redraw();
         }
         let now = Instant::now();
@@ -4336,7 +4424,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // selection and re-lay out its rows while the resize is
                 // already being debounced.
                 if self.outline_open {
-                    self.center_outline_selection();
+                    self.snap_outline_selection();
                 }
                 self.request_redraw();
             }
@@ -4456,6 +4544,40 @@ fn outline_scroll_limits(len: usize, viewport_h: u32, row_height: u32) -> (f32, 
         row_height / 2.0 - viewport_h / 2.0,
         height - row_height / 2.0 - viewport_h / 2.0,
     )
+}
+
+/// Whether a rendered outline window covers the rows that `scroll` shows.
+///
+/// Blank space above the first rows and below the last ones is intentional, so
+/// only the non-blank part of the viewport has to be inside the texture. This
+/// decides whether a centering move can glide or must snap and wait for a new
+/// window.
+fn outline_window_covers(
+    scroll: f32,
+    viewport_h: u32,
+    len: usize,
+    row_height: u32,
+    bitmap_start: usize,
+    bitmap_rows: usize,
+) -> bool {
+    let row_height = row_height.max(1) as f32;
+    let height = len as f32 * row_height;
+    let top = bitmap_start as f32 * row_height;
+    let bottom = top + bitmap_rows as f32 * row_height;
+    let content_top = scroll.max(0.0);
+    let content_bottom = (scroll + viewport_h as f32).min(height);
+    content_top >= top && content_bottom <= bottom
+}
+
+/// Ease-in-out curve for the outline centering glide, matching the page turn:
+/// a gentle start, a short glide, and a gentle landing.
+fn outline_glide_ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t.powi(3)
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
 }
 
 /// Decide whether the outline actually needs a new bitmap window. The
@@ -5508,6 +5630,78 @@ mod tests {
         assert!(close(min, center(0)));
         assert!(close(max, center(last)));
         assert!(outline_centered_scroll(len, last, viewport, row) <= max);
+    }
+
+    #[test]
+    fn outline_glide_only_runs_inside_the_cached_window() {
+        let row = OUTLINE_ROW_HEIGHT;
+        let viewport = 10 * row;
+        let len = 100;
+
+        // A short list is fully covered by its own window.
+        let short = 5;
+        assert!(outline_window_covers(
+            outline_centered_scroll(short, 0, viewport, row),
+            viewport,
+            short,
+            row,
+            0,
+            short,
+        ));
+
+        // The first row's blank margin is intentional; its rows are covered by
+        // a window that starts at the top.
+        assert!(outline_window_covers(
+            outline_centered_scroll(len, 0, viewport, row),
+            viewport,
+            len,
+            row,
+            0,
+            len,
+        ));
+
+        // A distant Home jump is not covered by a middle window.
+        assert!(!outline_window_covers(
+            outline_centered_scroll(len, 0, viewport, row),
+            viewport,
+            len,
+            row,
+            40,
+            40,
+        ));
+
+        // A move inside the cached margin can glide.
+        assert!(outline_window_covers(
+            outline_centered_scroll(len, 50, viewport, row),
+            viewport,
+            len,
+            row,
+            40,
+            40,
+        ));
+
+        // The last row's blank margin is intentional too.
+        assert!(outline_window_covers(
+            outline_centered_scroll(len, len - 1, viewport, row),
+            viewport,
+            len,
+            row,
+            len - 40,
+            40,
+        ));
+    }
+
+    #[test]
+    fn outline_glide_eases_from_zero_to_one() {
+        assert!(close(outline_glide_ease(0.0), 0.0));
+        assert!(close(outline_glide_ease(1.0), 1.0));
+        assert!(close(outline_glide_ease(0.5), 0.5));
+        let mut previous = 0.0;
+        for step in 0..=20 {
+            let value = outline_glide_ease(step as f32 / 20.0);
+            assert!(value >= previous);
+            previous = value;
+        }
     }
 
     fn outline_entries() -> Vec<OutlineEntry> {
