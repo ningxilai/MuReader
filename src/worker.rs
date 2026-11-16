@@ -67,9 +67,6 @@ pub enum Command {
         row_height: u32,
         start: usize,
         count: usize,
-        selected: Option<usize>,
-        veil: Option<u32>,
-        rail: Option<u32>,
         style: OutlineStyle,
     },
     Quit,
@@ -78,11 +75,7 @@ pub enum Command {
 pub enum Event {
     Page(Box<RenderedPage>),
     Outline(Vec<OutlineEntry>),
-    OutlineBitmap {
-        start: usize,
-        selected: Option<usize>,
-        bitmap: PageBitmap,
-    },
+    OutlineBitmap { start: usize, bitmap: PageBitmap },
     Status(String),
     Error(String),
     Fatal(String),
@@ -317,19 +310,13 @@ fn run(
                 row_height,
                 start,
                 count,
-                selected,
-                veil,
-                rail,
                 style,
             } => {
                 if let Some(engine) = engine.as_mut() {
-                    match engine.render_outline(
-                        width, row_height, start, count, selected, veil, rail, style,
-                    ) {
+                    match engine.render_outline(width, row_height, start, count, style) {
                         Ok(Some(bitmap)) => {
                             let _ = proxy.send_event(UserEvent::Worker(Event::OutlineBitmap {
                                 start,
-                                selected,
                                 bitmap,
                             }));
                         }

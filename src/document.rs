@@ -116,10 +116,8 @@ pub fn scroll_side_margin(viewport_width: u32) -> u32 {
 /// palette only needs the page margins, so a tiny preview is enough.
 const BOOK_SAMPLE_SIZE: f32 = 96.0;
 
-/// Left padding for outline titles. It also keeps the selection rail clear of
-/// the first glyph.
+/// Left padding for outline titles.
 const OUTLINE_TEXT_PADDING: usize = 12;
-const OUTLINE_RAIL_WIDTH: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fit {
@@ -1443,9 +1441,6 @@ impl RenderEngine {
         row_height: u32,
         start: usize,
         count: usize,
-        selected: Option<usize>,
-        veil: Option<u32>,
-        rail: Option<u32>,
         style: OutlineStyle,
     ) -> Result<Option<PageBitmap>, String> {
         if self.outline.is_empty() {
@@ -1475,40 +1470,11 @@ impl RenderEngine {
 
         for (index, entry) in outline[start..start + count].iter().enumerate() {
             let indent = entry.depth.saturating_mul(14).min(width as usize / 2);
-            let highlighted = selected == Some(start + index);
             let row_top = (index * row_height as usize) as u32;
-            // Paint the selection wash before the text so the glyphs keep
-            // their own color and only become brighter.
-            if highlighted {
-                if let Some(veil) = veil {
-                    fill_bitmap_rect(
-                        &mut pixels,
-                        width,
-                        height,
-                        0,
-                        row_top,
-                        width,
-                        row_height,
-                        veil,
-                    );
-                }
-                if let Some(rail) = rail {
-                    fill_bitmap_rect(
-                        &mut pixels,
-                        width,
-                        height,
-                        1,
-                        row_top,
-                        OUTLINE_RAIL_WIDTH,
-                        row_height,
-                        rail,
-                    );
-                }
-            }
-            let (r, g, b) = rgb8(if highlighted {
-                // Selection is brightness, not a hue change.
-                style.selected_text
-            } else if entry.depth == 0 {
+            // The selection is drawn by the GPU as an overlay, so the bitmap
+            // only depends on the rows and the panel style. Moving the
+            // selection never re-renders or re-uploads this texture.
+            let (r, g, b) = rgb8(if entry.depth == 0 {
                 style.text
             } else {
                 style.muted
@@ -1519,7 +1485,7 @@ impl RenderEngine {
             engine.draw_line(
                 &title,
                 14.0,
-                if highlighted || entry.depth == 0 {
+                if entry.depth == 0 {
                     Weight::BOLD
                 } else {
                     Weight::NORMAL
@@ -2319,26 +2285,6 @@ impl RenderEngine {
         if let Some(index) = victim {
             self.page_cache.remove(index);
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fill_bitmap_rect(
-    pixels: &mut [u32],
-    width: u32,
-    height: u32,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-    color: u32,
-) {
-    let x1 = x.saturating_add(w).min(width);
-    let y1 = y.saturating_add(h).min(height);
-    for row in y..y1 {
-        let start = row as usize * width as usize + x.min(width) as usize;
-        let end = row as usize * width as usize + x1 as usize;
-        pixels[start..end].fill(color);
     }
 }
 
@@ -3261,83 +3207,6 @@ mod tests {
         assert!(titles.contains(&"Chapter One"), "{titles:?}");
         assert!(titles.contains(&"Section A"), "{titles:?}");
         assert!(titles.contains(&"Chapter Two"), "{titles:?}");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn outline_selection_brightens_text_and_keeps_a_clear_rail() {
-        let _guard = doc_test_guard();
-        let dir = test_dir("outline-selection");
-        let path = dir.join("sections.html");
-        let mut html = String::from("<!doctype html><html><body><h1>Chapter One</h1>");
-        for i in 0..160 {
-            html.push_str(&format!(
-                "<p>Paragraph {i}. Lorem ipsum dolor sit amet, consectetur adipiscing elit.</p>"
-            ));
-        }
-        html.push_str("<h1>Chapter Two</h1></body></html>");
-        std::fs::write(&path, html).unwrap();
-
-        let catalog = Arc::new(crate::fonts::FontCatalog::new(None).unwrap());
-        mupdf::set_font_loader(crate::fonts::EpubFontLoader::new(catalog.clone()));
-        let mut engine = RenderEngine::open(&path, catalog, None, false).unwrap();
-        let veil = 0x0040_4448;
-        let rail = 0x0012_3456;
-        let style = OutlineStyle::default();
-        let plain = engine
-            .render_outline(320, 28, 0, 4, None, None, None, style)
-            .unwrap()
-            .unwrap();
-        let selected = engine
-            .render_outline(320, 28, 0, 4, Some(0), Some(veil), Some(rail), style)
-            .unwrap()
-            .unwrap();
-
-        let width = plain.width as usize;
-        let row_height = 28usize;
-        fn row_block(bitmap: &PageBitmap, row: usize, width: usize, row_height: usize) -> &[u32] {
-            let start = row * row_height * width;
-            &bitmap.pixels[start..start + row_height * width]
-        }
-        let last = row_height * width - 1;
-
-        // Selection bakes a faint row veil into the bitmap.
-        assert_eq!(row_block(&plain, 0, width, row_height)[last], style.panel);
-        let selected_row = row_block(&selected, 0, width, row_height);
-        assert_eq!(selected_row[last], veil);
-        // The rail stays in the left padding, clear of the title glyphs.
-        assert_eq!(selected_row[1], rail);
-        assert_eq!(selected_row[4], veil);
-        assert!(
-            !selected_row[4..OUTLINE_TEXT_PADDING + 1].contains(&rail),
-            "rail must not reach the text padding"
-        );
-
-        // Selected text is pure white; unselected text is only near-white, so
-        // the selection brightens without adding a warm hue.
-        let bright = |row: &[u32], from: usize| {
-            row[from..]
-                .iter()
-                .filter(|pixel| {
-                    let r = (*pixel >> 16) & 0xff;
-                    let g = (*pixel >> 8) & 0xff;
-                    let b = *pixel & 0xff;
-                    r == 0xff && g == 0xff && b == 0xff
-                })
-                .count()
-        };
-        assert_eq!(
-            bright(
-                row_block(&plain, 0, width, row_height),
-                OUTLINE_TEXT_PADDING
-            ),
-            0
-        );
-        assert!(
-            bright(selected_row, OUTLINE_TEXT_PADDING) > 0,
-            "selected title should be drawn in white"
-        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

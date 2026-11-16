@@ -54,36 +54,64 @@ impl Timeline {
     }
 }
 
-/// An eased transition between two scalar positions.
+/// A critically damped spring for following a moving UI target.
 ///
-/// The destination is absolute: a frame can be sampled without knowing the
-/// previous one. Callers that can be interrupted simply start a new `Tween`
-/// from the value they are currently showing.
+/// Retargeting only changes the destination: position and velocity are kept,
+/// so repeated key presses extend one motion instead of restarting a curve.
+/// That is what keeps a held arrow key from pumping the whole panel back and
+/// forth. The exact critically damped solution is frame-rate independent, so a
+/// dropped frame does not change the feel.
 #[derive(Clone, Copy, Debug)]
-pub struct Tween {
-    timeline: Timeline,
-    from: f32,
-    to: f32,
+pub struct Spring {
+    position: f32,
+    velocity: f32,
+    target: f32,
+    last: Instant,
+    omega: f32,
 }
 
-impl Tween {
-    pub fn new(from: f32, to: f32, duration: Duration) -> Self {
+impl Spring {
+    pub fn new(position: f32, target: f32, omega: f32) -> Self {
         Self {
-            timeline: Timeline::new(duration),
-            from,
-            to,
+            position,
+            velocity: 0.0,
+            target,
+            last: Instant::now(),
+            omega: omega.max(0.001),
         }
     }
 
-    /// The value for this frame, or `None` when the tween is done.
-    pub fn sample(&self, now: Instant) -> Option<f32> {
-        self.timeline
-            .progress(now)
-            .map(|t| self.from + (self.to - self.from) * t)
+    /// Move the destination without disturbing the current motion.
+    pub fn retarget(&mut self, target: f32) {
+        self.target = target;
     }
 
     pub fn target(&self) -> f32 {
-        self.to
+        self.target
+    }
+
+    pub fn is_settled(&self) -> bool {
+        (self.target - self.position).abs() <= SPRING_SETTLE_DISTANCE
+            && self.velocity.abs() <= SPRING_SETTLE_SPEED
+    }
+
+    /// Advance to `now` and return the new position.
+    pub fn advance(&mut self, now: Instant) -> f32 {
+        let dt = now
+            .saturating_duration_since(self.last)
+            .as_secs_f32()
+            .clamp(0.0, MAX_FRAME_SECONDS);
+        self.last = now;
+        if dt <= 0.0 {
+            return self.position;
+        }
+        // Exact critically damped step: `x` is the offset from the target.
+        let x = self.position - self.target;
+        let decay = (-self.omega * dt).exp();
+        let temp = (self.velocity + self.omega * x) * dt;
+        self.position = self.target + (x + temp) * decay;
+        self.velocity = (self.velocity - self.omega * temp) * decay;
+        self.position
     }
 }
 
@@ -104,6 +132,10 @@ const SCROLL_GLIDE_SNAP: f32 = 0.5;
 /// Ignore a stalled frame's elapsed time beyond this, so a compositor hitch
 /// cannot turn into one huge jump.
 const MAX_FRAME_SECONDS: f32 = 0.05;
+/// A spring closer than this to its target and slower than this speed counts
+/// as settled; the caller can then snap the last fraction of a pixel.
+const SPRING_SETTLE_DISTANCE: f32 = 0.25;
+const SPRING_SETTLE_SPEED: f32 = 1.0;
 
 /// In-flight smooth scroll for key and wheel steps.
 ///
@@ -280,11 +312,48 @@ mod tests {
     }
 
     #[test]
-    fn tween_samples_its_absolute_destination() {
-        let tween = Tween::new(10.0, 30.0, Duration::from_millis(100));
-        assert_eq!(tween.target(), 30.0);
-        let value = tween.sample(Instant::now()).unwrap();
-        assert!((10.0..30.0).contains(&value));
+    fn spring_retargets_without_restarting_the_motion() {
+        let mut spring = Spring::new(0.0, 100.0, 20.0);
+        let mut now = Instant::now();
+        let mut moving = 0.0;
+        for _ in 0..6 {
+            now += Duration::from_millis(16);
+            moving = spring.advance(now);
+        }
+        assert!(moving > 0.0);
+
+        // A new key press moves the destination further; the current position
+        // and velocity continue, so the panel never lurches back to a stop.
+        spring.retarget(200.0);
+        now += Duration::from_millis(16);
+        let next = spring.advance(now);
+        assert!(next > moving);
+
+        let mut position = next;
+        let mut frames = 0;
+        while !spring.is_settled() {
+            now += Duration::from_millis(16);
+            position = spring.advance(now);
+            frames += 1;
+            assert!(frames < 1_000, "spring did not settle");
+        }
+        assert!((position - 200.0).abs() <= SPRING_SETTLE_DISTANCE);
+    }
+
+    #[test]
+    fn spring_is_frame_rate_independent() {
+        let mut slow = Spring::new(0.0, 100.0, 18.0);
+        let mut fast = Spring::new(0.0, 100.0, 18.0);
+        let start = Instant::now();
+        let mut slow_position = 0.0;
+        for step in 1..=6 {
+            slow_position = slow.advance(start + Duration::from_millis(16 * step));
+        }
+        let mut fast_position = 0.0;
+        for step in 1..=24 {
+            fast_position = fast.advance(start + Duration::from_millis(4 * step));
+        }
+        assert!(close(slow_position, fast_position));
     }
 
     #[test]

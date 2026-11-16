@@ -53,7 +53,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use activation::Activation;
-use animation::{ScrollGlide, Timeline, Tween};
+use animation::{ScrollGlide, Spring, Timeline};
 use clipboard::{ClipboardHandle, ClipboardNotice};
 use config::Config;
 use document::{
@@ -85,6 +85,12 @@ const OUTLINE_MIN_WIDTH: u32 = 232;
 const OUTLINE_MAX_WIDTH: u32 = 360;
 const OUTLINE_MIN_CONTENT: u32 = 240;
 const OUTLINE_ROW_HEIGHT: u32 = 28;
+/// Width of the accent rail on the selected outline row.
+const OUTLINE_RAIL_WIDTH: i32 = 3;
+/// White wash over the selected row. It brightens the glyphs and the row
+/// background together, matching the old baked selection without making the
+/// bitmap depend on which row is focused.
+const OUTLINE_SELECTION_BRIGHTEN: f32 = 0.10;
 /// Rows requested at once when the outline needs a new bitmap window. A tall
 /// window also gets enough margin to cover the viewport in a single request.
 const OUTLINE_WINDOW_MIN_ROWS: usize = 256;
@@ -95,13 +101,24 @@ const MENU_MAX_ROWS: usize = 10;
 const MENU_PADDING: u32 = 16;
 /// Room for a modifier combination such as `C-=` or `M-w`.
 const MENU_KEY_COLUMN: u32 = 72;
-/// Wait for the outline selection to settle before previewing it. Without this
-/// debounce, holding an arrow key queues one full page render per row.
-const OUTLINE_PREVIEW_DELAY: Duration = Duration::from_millis(90);
-/// Short glide when the outline selection re-centers. The panel is a texture,
-/// so a frame only moves its draw offset; the GPU composites the same bitmap
-/// and nothing is re-rendered or re-uploaded.
-const OUTLINE_GLIDE_DURATION: Duration = Duration::from_millis(140);
+/// Spring stiffness for the outline selection. The panel is a texture, so a
+/// frame only moves its draw offset; the GPU composites the same bitmap and
+/// nothing is re-rendered or re-uploaded. A spring keeps its velocity when the
+/// selection changes, so a held key glides instead of restarting a curve.
+const OUTLINE_SPRING_OMEGA: f32 = 22.0;
+/// Blank space the selection may pull past the first or last row, as a
+/// fraction of the panel width. It lifts the focused row away from the edge
+/// without turning the panel into a mostly empty column.
+const OUTLINE_EDGE_BLANK_RATIO: f32 = 0.618;
+/// Base wait before previewing a selected outline page, plus a little per row
+/// of travel. The delay grows with the jump, and the preview is held back
+/// until the centering spring settles, so a held key never queues a page
+/// render per row.
+const OUTLINE_PREVIEW_DELAY: Duration = Duration::from_millis(180);
+const OUTLINE_PREVIEW_PER_ROW: Duration = Duration::from_millis(8);
+const OUTLINE_PREVIEW_MAX_DELAY: Duration = Duration::from_millis(400);
+/// Re-check interval while the preview is waiting for the spring to settle.
+const OUTLINE_PREVIEW_POLL: Duration = Duration::from_millis(40);
 /// At an explicit zoom a page bitmap can be large. Skip live previews once it
 /// exceeds this many pixels so outline browsing cannot stall the UI on an
 /// expensive render/upload.
@@ -379,7 +396,6 @@ struct CommandMenu {
 struct OutlineRequest {
     width: u32,
     start: usize,
-    selected: usize,
     background: u32,
 }
 
@@ -573,7 +589,6 @@ struct App {
     outline_bitmap_start: usize,
     /// Width and page background baked into the current outline bitmap.
     outline_bitmap_width: u32,
-    outline_bitmap_selected: Option<usize>,
     outline_bitmap_background: u32,
     outline_revision: u64,
     /// The exact outline bitmap request currently in flight.
@@ -662,7 +677,7 @@ struct App {
     pending_turn: Option<TurnDirection>,
     animation: Option<SpreadAnimation>,
     scroll_glide: Option<ScrollGlide>,
-    outline_glide: Option<Tween>,
+    outline_spring: Option<Spring>,
     progress: ProgressStore,
     /// Pages visited by following a link or an outline entry. Normal page
     /// turns do not create history entries; Back/Forward move between
@@ -730,7 +745,6 @@ impl App {
             outline_bitmap: None,
             outline_bitmap_start: 0,
             outline_bitmap_width: 0,
-            outline_bitmap_selected: None,
             outline_bitmap_background: 0x00ff_ffff,
             outline_revision: 0,
             outline_requested: None,
@@ -793,7 +807,7 @@ impl App {
             pending_turn: None,
             animation: None,
             scroll_glide: None,
-            outline_glide: None,
+            outline_spring: None,
             progress,
             history: NavigationHistory::default(),
             recorded_page: None,
@@ -831,7 +845,6 @@ impl App {
         self.loading_bitmap = None;
         self.outline_bitmap = None;
         self.outline_requested = None;
-        self.outline_bitmap_selected = None;
         if let Some(menu) = self.command_menu.as_mut() {
             menu.dirty = true;
         }
@@ -1352,24 +1365,27 @@ impl App {
         self.request_redraw();
     }
 
-    /// Scroll offset that puts the selected row in the middle of the panel.
+    /// Scroll offset that follows the selected row.
     ///
     /// A list shorter than the panel is centered as a whole. A taller list
-    /// centers the selected row, which leaves blank space above the first rows
-    /// and below the last ones instead of pinning the content to an edge.
+    /// keeps its normal resting position flush with the panel and only pulls
+    /// past an edge by a small elastic margin when the first or last row is
+    /// focused.
     fn outline_center_scroll(&self) -> f32 {
         let (_, viewport_h) = self.viewport();
+        let edge_blank = self.outline_width() as f32 * OUTLINE_EDGE_BLANK_RATIO;
         outline_centered_scroll(
             self.outline.len(),
             self.outline_selected,
             viewport_h,
             OUTLINE_ROW_HEIGHT,
+            edge_blank,
         )
     }
 
-    /// Scroll range for manual wheel movement. Both ends stop once the first
-    /// or last row is centered, so the reader can reach the same blank margins
-    /// that focus-driven scrolling leaves above and below the list.
+    /// Scroll range for manual wheel movement. A tall list rests flush with
+    /// the panel at both ends; the selection may pull slightly past them, but
+    /// the wheel itself never scrolls into blank space.
     fn outline_scroll_bounds(&self) -> (f32, f32) {
         let (_, viewport_h) = self.viewport();
         outline_scroll_limits(self.outline.len(), viewport_h, OUTLINE_ROW_HEIGHT)
@@ -1381,11 +1397,9 @@ impl App {
         }
         let start = start.min(self.outline.len() - 1);
         let count = count.clamp(1, self.outline.len() - start);
-        let selected = self.outline_selected.min(self.outline.len() - 1);
         let request = OutlineRequest {
             width: self.outline_width(),
             start,
-            selected,
             background: self.document_background(),
         };
         if self.outline_requested == Some(request) {
@@ -1397,11 +1411,6 @@ impl App {
             row_height: OUTLINE_ROW_HEIGHT,
             start,
             count,
-            selected: Some(selected),
-            // Match the command panel: a selected row uses the raised surface
-            // and a slim accent rail instead of a wash of the page background.
-            veil: Some(self.theme.panel_selected),
-            rail: Some(self.theme.accent),
             style: self.theme.outline,
         });
     }
@@ -1429,9 +1438,10 @@ impl App {
             || self.outline_bitmap_background != self.document_background();
         let (start, count) = match window {
             Some(window) => window,
-            // The visible window is already cached, but the selection, panel
-            // width, or page background changed: re-render the same rows.
-            None if stale || self.outline_bitmap_selected != Some(self.outline_selected) => {
+            // The visible window is already cached, but the panel width or
+            // page background changed: re-render the same rows. Selection is
+            // a GPU overlay, so moving it never re-renders this texture.
+            None if stale => {
                 let start = self.outline_bitmap_start.min(self.outline.len() - 1);
                 (start, current_rows.max(1))
             }
@@ -1446,15 +1456,28 @@ impl App {
     /// flight.
     fn center_outline_selection(&mut self) {
         let target = self.outline_center_scroll();
-        let from = self.outline_scroll;
-        if (target - from).abs() < 0.5 || !self.outline_target_is_cached(target) {
-            self.outline_glide = None;
+        if !self.outline_target_is_cached(target) {
+            // A distant jump (Home/End) would animate through rows that are
+            // not in the texture. Land on the target and fetch a new window.
+            self.outline_spring = None;
             self.outline_scroll = target;
             self.ensure_outline_window();
             self.request_redraw();
             return;
         }
-        self.outline_glide = Some(Tween::new(from, target, OUTLINE_GLIDE_DURATION));
+        if let Some(spring) = self.outline_spring.as_mut() {
+            // Keep the current position and velocity: repeated key presses
+            // extend one motion instead of restarting an ease from zero.
+            spring.retarget(target);
+        } else if (target - self.outline_scroll).abs() < 0.5 {
+            self.outline_scroll = target;
+        } else {
+            self.outline_spring = Some(Spring::new(
+                self.outline_scroll,
+                target,
+                OUTLINE_SPRING_OMEGA,
+            ));
+        }
         self.ensure_outline_window();
         self.request_redraw();
     }
@@ -1462,7 +1485,7 @@ impl App {
     /// Center immediately. Opening the panel and resizing the window should
     /// land on the new geometry without a glide from a stale position.
     fn snap_outline_selection(&mut self) {
-        self.outline_glide = None;
+        self.outline_spring = None;
         self.outline_scroll = self.outline_center_scroll();
         self.ensure_outline_window();
     }
@@ -1488,22 +1511,22 @@ impl App {
         )
     }
 
-    fn tick_outline_glide(&mut self) {
-        let Some(glide) = self.outline_glide else {
+    fn tick_outline_spring(&mut self) {
+        let Some(spring) = self.outline_spring.as_mut() else {
             return;
         };
-        match glide.sample(Instant::now()) {
-            Some(scroll) => self.outline_scroll = scroll,
-            None => {
-                self.outline_scroll = glide.target();
-                self.outline_glide = None;
-            }
+        let position = spring.advance(Instant::now());
+        let settled = spring.is_settled();
+        let target = spring.target();
+        self.outline_scroll = if settled { target } else { position };
+        if settled {
+            self.outline_spring = None;
         }
     }
 
     fn close_outline(&mut self) {
         self.finish_animation();
-        self.outline_glide = None;
+        self.outline_spring = None;
         self.outline_preview = None;
         // A preview may still be in flight, so restore the original page even
         // when `self.page` has not caught up yet.
@@ -1513,7 +1536,6 @@ impl App {
         }
         self.outline_open = false;
         self.outline_requested = None;
-        self.outline_bitmap_selected = None;
         self.outline_origin_entry = None;
         self.pending_zooms.clear();
         self.last_requested_scale = self.scale;
@@ -1565,9 +1587,17 @@ impl App {
         {
             return;
         }
+        // The wait grows with the distance travelled, so a single row previews
+        // quickly while a PageDown or End jump gives the eye time to follow
+        // the selection before the page changes. `about_to_wait` also holds
+        // this back until the centering spring has settled.
+        let travel = (self.outline_center_scroll() - self.outline_scroll).abs();
+        let rows = ((travel / OUTLINE_ROW_HEIGHT as f32).ceil() as u32).min(64);
+        let delay =
+            (OUTLINE_PREVIEW_DELAY + OUTLINE_PREVIEW_PER_ROW * rows).min(OUTLINE_PREVIEW_MAX_DELAY);
         self.outline_preview = Some(PendingOutlinePreview {
             page,
-            at: Instant::now() + OUTLINE_PREVIEW_DELAY,
+            at: Instant::now() + delay,
         });
     }
 
@@ -2310,7 +2340,6 @@ impl App {
         // selection frame so closing which-key always returns focus there.
         if self.outline_open {
             self.outline_requested = None;
-            self.outline_bitmap_selected = None;
             self.center_outline_selection();
         }
         self.update_title();
@@ -2976,7 +3005,6 @@ impl App {
         }
         self.outline_preview = None;
         self.outline_requested = None;
-        self.outline_bitmap_selected = None;
         // Remember where the reader was so Escape can undo live previews.
         if self.outline_preview_origin.is_none() {
             self.outline_preview_origin = Some(self.reading_page());
@@ -3553,7 +3581,7 @@ impl App {
                 if self.outline.is_empty() {
                     if self.outline_open {
                         self.outline_open = false;
-                        self.outline_glide = None;
+                        self.outline_spring = None;
                         self.outline_preview = None;
                         self.outline_preview_origin = None;
                         self.outline_origin_entry = None;
@@ -3573,18 +3601,10 @@ impl App {
                 self.update_title();
                 self.request_redraw();
             }
-            WorkerEvent::OutlineBitmap {
-                start,
-                selected,
-                bitmap,
-            } => {
-                let Some(selected) = selected else {
-                    return;
-                };
+            WorkerEvent::OutlineBitmap { start, bitmap } => {
                 let expected = OutlineRequest {
                     width: self.outline_width(),
                     start,
-                    selected,
                     background: self.document_background(),
                 };
                 if self.outline_requested != Some(expected) {
@@ -3595,7 +3615,6 @@ impl App {
                 self.outline_bitmap = Some(bitmap);
                 self.outline_revision = self.outline_revision.wrapping_add(1);
                 self.outline_bitmap_start = start;
-                self.outline_bitmap_selected = Some(selected);
                 self.outline_requested = None;
                 // Only fetch the part of the outline that is visible. Do not
                 // move the scroll position here: mouse-wheel scrolling must
@@ -3819,9 +3838,15 @@ impl App {
         };
         if self.outline_open {
             self.finish_animation();
-            self.outline_glide = None;
+            self.outline_spring = None;
             let (min, max) = self.outline_scroll_bounds();
-            self.outline_scroll = (self.outline_scroll - dy).clamp(min, max);
+            // The selection may have parked the list inside its elastic
+            // margin. Keep that position instead of snapping the first wheel
+            // tick back to the flush edge; the wheel can only move toward the
+            // normal range.
+            let lo = min.min(self.outline_scroll);
+            let hi = max.max(self.outline_scroll);
+            self.outline_scroll = (self.outline_scroll - dy).clamp(lo, hi);
             self.ensure_outline_window();
             self.request_redraw();
             return;
@@ -3923,7 +3948,7 @@ impl App {
     fn draw(&mut self) {
         self.tick_scroll_glide();
         self.tick_animation();
-        self.tick_outline_glide();
+        self.tick_outline_spring();
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -4065,6 +4090,23 @@ impl App {
                     Rect::new(0, top, panel.width as i32, panel.height as i32),
                     panel_clip,
                 );
+                // Selection is a GPU overlay, not part of the bitmap. Moving
+                // it costs two quads and never re-renders or re-uploads the
+                // outline texture while a key is held.
+                if panel_w > 0 {
+                    let selected_top =
+                        self.outline_selected as i32 * row_height - self.outline_scroll as i32;
+                    list.solid(
+                        Rect::new(0, selected_top, panel_w, row_height),
+                        rgb(self.theme.outline.selected_text, OUTLINE_SELECTION_BRIGHTEN),
+                        panel_clip,
+                    );
+                    list.solid(
+                        Rect::new(0, selected_top, OUTLINE_RAIL_WIDTH, row_height),
+                        rgb(self.theme.accent, 1.0),
+                        panel_clip,
+                    );
+                }
             }
 
             if panel_w > 0 {
@@ -4251,7 +4293,8 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.animation.is_some() || self.scroll_glide.is_some() || self.outline_glide.is_some() {
+        if self.animation.is_some() || self.scroll_glide.is_some() || self.outline_spring.is_some()
+        {
             self.request_redraw();
         }
         let now = Instant::now();
@@ -4267,18 +4310,26 @@ impl ApplicationHandler<UserEvent> for App {
             None => {}
         }
 
-        if self
+        let preview_due = self
             .outline_preview
             .as_ref()
-            .is_some_and(|preview| now >= preview.at)
-        {
-            let preview = self.outline_preview.take().expect("outline preview is due");
-            if self.outline_open
-                && self.outline_preview_origin.is_some()
-                && preview.page != self.reading_page()
-            {
-                self.clear_scroll_recenter();
-                self.send(Command::GotoPage(preview.page));
+            .is_some_and(|preview| now >= preview.at);
+        if preview_due {
+            if self.outline_spring.is_some() {
+                // The selection is still moving. Keep the preview lazy and
+                // check again after another frame's worth of settling.
+                if let Some(preview) = self.outline_preview.as_mut() {
+                    preview.at = now + OUTLINE_PREVIEW_POLL;
+                }
+            } else {
+                let preview = self.outline_preview.take().expect("outline preview is due");
+                if self.outline_open
+                    && self.outline_preview_origin.is_some()
+                    && preview.page != self.reading_page()
+                {
+                    self.clear_scroll_recenter();
+                    self.send(Command::GotoPage(preview.page));
+                }
             }
         }
         if let Some(preview) = self.outline_preview.as_ref() {
@@ -4428,22 +4479,39 @@ fn scroll_menu_to_selection(menu: &mut CommandMenu, count: usize) {
 /// Scroll offset that centers the selected outline row.
 ///
 /// A list shorter than the viewport is centered as a whole. A taller list
-/// centers the selected row, which leaves blank space above the first rows and
-/// below the last ones instead of pinning the content to an edge.
-fn outline_centered_scroll(len: usize, selected: usize, viewport_h: u32, row_height: u32) -> f32 {
+/// keeps its normal resting position flush with the panel: the selected row is
+/// centered when it is in the middle, but the first and last rows pull the
+/// list past the edge by the small elastic margin instead of half a viewport.
+fn outline_centered_scroll(
+    len: usize,
+    selected: usize,
+    viewport_h: u32,
+    row_height: u32,
+    edge_blank: f32,
+) -> f32 {
     let viewport_h = viewport_h as f32;
     let row_height = row_height.max(1) as f32;
     let height = len as f32 * row_height;
     if height <= viewport_h {
         return -(viewport_h - height) / 2.0;
     }
-    let selected = selected.min(len.saturating_sub(1)) as f32;
-    selected * row_height + row_height / 2.0 - viewport_h / 2.0
+    let last = len.saturating_sub(1);
+    let selected = selected.min(last);
+    let max = height - viewport_h;
+    let blank = edge_blank.max(0.0);
+    if selected == 0 {
+        return -blank;
+    }
+    if selected == last {
+        return max + blank;
+    }
+    let ideal = selected as f32 * row_height + row_height / 2.0 - viewport_h / 2.0;
+    ideal.clamp(0.0, max)
 }
 
-/// Scroll limits for manual wheel movement. Both ends stop once the first or
-/// last row is centered, so the reader can reach the same blank margins that
-/// focus-driven scrolling leaves above and below the list.
+/// Scroll limits for manual wheel movement. A tall list stops flush with the
+/// panel at both ends; the elastic margin is reserved for focus-driven
+/// scrolling so the wheel never parks the list in blank space.
 fn outline_scroll_limits(len: usize, viewport_h: u32, row_height: u32) -> (f32, f32) {
     let viewport_h = viewport_h as f32;
     let row_height = row_height.max(1) as f32;
@@ -4452,10 +4520,7 @@ fn outline_scroll_limits(len: usize, viewport_h: u32, row_height: u32) -> (f32, 
         let centered = -(viewport_h - height) / 2.0;
         return (centered, centered);
     }
-    (
-        row_height / 2.0 - viewport_h / 2.0,
-        height - row_height / 2.0 - viewport_h / 2.0,
-    )
+    (0.0, height - viewport_h)
 }
 
 /// Whether a rendered outline window covers the rows that `scroll` shows.
@@ -5437,7 +5502,7 @@ mod tests {
         let centered = -(viewport as f32 - height) / 2.0;
         for selected in 0..len {
             assert!(close(
-                outline_centered_scroll(len, selected, viewport, row),
+                outline_centered_scroll(len, selected, viewport, row, 100.0),
                 centered
             ));
         }
@@ -5449,49 +5514,59 @@ mod tests {
     }
 
     #[test]
-    fn tall_outline_centers_the_selection_with_blank_edges() {
+    fn tall_outline_rests_flush_and_uses_a_small_elastic_margin() {
         let row = OUTLINE_ROW_HEIGHT;
         let viewport = 10 * row;
         let len = 100;
+        let blank = 100.0;
         let center = |selected: usize| {
             selected as f32 * row as f32 + row as f32 / 2.0 - viewport as f32 / 2.0
         };
 
-        // The first row can be centered, which leaves half a viewport blank
-        // above it instead of pinning the list to the top.
+        // The first row pulls the list past the top edge, but only by the
+        // elastic margin, not half a viewport.
         assert!(close(
-            outline_centered_scroll(len, 0, viewport, row),
-            center(0)
+            outline_centered_scroll(len, 0, viewport, row, blank),
+            -blank
         ));
-        assert!(outline_centered_scroll(len, 0, viewport, row) < 0.0);
+        assert!(outline_centered_scroll(len, 0, viewport, row, blank) > center(0));
 
+        // Moving to the second row lets the list rest flush at the top.
+        assert_eq!(outline_centered_scroll(len, 1, viewport, row, blank), 0.0);
+
+        // A middle row still centers normally.
         assert!(close(
-            outline_centered_scroll(len, 50, viewport, row),
+            outline_centered_scroll(len, 50, viewport, row, blank),
             center(50)
         ));
 
-        // The last row can be centered too, leaving blank space below.
+        // The last row uses the same margin below the list; the row before it
+        // rests flush at the bottom.
         let last = len - 1;
-        assert!(close(
-            outline_centered_scroll(len, last, viewport, row),
-            center(last)
-        ));
         let (min, max) = outline_scroll_limits(len, viewport, row);
-        assert!(close(min, center(0)));
-        assert!(close(max, center(last)));
-        assert!(outline_centered_scroll(len, last, viewport, row) <= max);
+        assert_eq!(min, 0.0);
+        assert!(close(max, len as f32 * row as f32 - viewport as f32));
+        assert!(close(
+            outline_centered_scroll(len, last - 1, viewport, row, blank),
+            max
+        ));
+        assert!(close(
+            outline_centered_scroll(len, last, viewport, row, blank),
+            max + blank
+        ));
     }
 
     #[test]
-    fn outline_glide_only_runs_inside_the_cached_window() {
+    fn outline_spring_only_runs_inside_the_cached_window() {
         let row = OUTLINE_ROW_HEIGHT;
         let viewport = 10 * row;
         let len = 100;
+        let blank = 100.0;
 
         // A short list is fully covered by its own window.
         let short = 5;
         assert!(outline_window_covers(
-            outline_centered_scroll(short, 0, viewport, row),
+            outline_centered_scroll(short, 0, viewport, row, blank),
             viewport,
             short,
             row,
@@ -5499,10 +5574,10 @@ mod tests {
             short,
         ));
 
-        // The first row's blank margin is intentional; its rows are covered by
-        // a window that starts at the top.
+        // The first row's elastic margin is intentional; its rows are covered
+        // by a window that starts at the top.
         assert!(outline_window_covers(
-            outline_centered_scroll(len, 0, viewport, row),
+            outline_centered_scroll(len, 0, viewport, row, blank),
             viewport,
             len,
             row,
@@ -5512,7 +5587,7 @@ mod tests {
 
         // A distant Home jump is not covered by a middle window.
         assert!(!outline_window_covers(
-            outline_centered_scroll(len, 0, viewport, row),
+            outline_centered_scroll(len, 0, viewport, row, blank),
             viewport,
             len,
             row,
@@ -5522,7 +5597,7 @@ mod tests {
 
         // A move inside the cached margin can glide.
         assert!(outline_window_covers(
-            outline_centered_scroll(len, 50, viewport, row),
+            outline_centered_scroll(len, 50, viewport, row, blank),
             viewport,
             len,
             row,
@@ -5530,9 +5605,9 @@ mod tests {
             40,
         ));
 
-        // The last row's blank margin is intentional too.
+        // The last row's elastic margin is intentional too.
         assert!(outline_window_covers(
-            outline_centered_scroll(len, len - 1, viewport, row),
+            outline_centered_scroll(len, len - 1, viewport, row, blank),
             viewport,
             len,
             row,
