@@ -4114,8 +4114,11 @@ impl App {
 
             if let Some(panel) = self.outline_bitmap.as_ref() {
                 let row_height = OUTLINE_ROW_HEIGHT as i32;
-                let top =
-                    self.outline_bitmap_start as i32 * row_height - self.outline_scroll as i32;
+                // The spring position is fractional. Round once and use the
+                // same integer for the bitmap and the selection overlay so the
+                // band never drifts by a pixel from its row.
+                let scroll = self.outline_scroll.round() as i32;
+                let top = self.outline_bitmap_start as i32 * row_height - scroll;
                 list.texture(
                     OUTLINE_TEXTURE,
                     Rect::new(0, top, panel.width as i32, panel.height as i32),
@@ -4125,8 +4128,7 @@ impl App {
                 // it costs two quads and never re-renders or re-uploads the
                 // outline texture while a key is held.
                 if panel_w > 0 {
-                    let selected_top =
-                        self.outline_selected as i32 * row_height - self.outline_scroll as i32;
+                    let selected_top = self.outline_selected as i32 * row_height - scroll;
                     list.solid(
                         Rect::new(0, selected_top, panel_w, row_height),
                         rgb(self.theme.outline.selected_text, OUTLINE_SELECTION_BRIGHTEN),
