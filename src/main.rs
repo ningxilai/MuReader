@@ -110,10 +110,17 @@ const OUTLINE_SPRING_OMEGA: f32 = 22.0;
 /// fraction of the panel width. It lifts the focused row away from the edge
 /// without turning the panel into a mostly empty column.
 const OUTLINE_EDGE_BLANK_RATIO: f32 = 0.618;
+/// Height of the central band the focused row moves through, as a fraction of
+/// the viewport. The row follows the selection inside this band; the list only
+/// scrolls when the row would leave it, so the focus stays put while the text
+/// slides underneath. At the list ends the row stays in the edge blank while
+/// it is used up, then is released into the band. This mirrors conservative
+/// scrolling with a scroll margin.
+const OUTLINE_FOCUS_BAND_RATIO: f32 = 0.618;
 /// Base wait before previewing a selected outline page, plus a little per row
 /// of travel. The delay grows with the jump, and the preview is held back
-/// until the centering spring settles, so a held key never queues a page
-/// render per row.
+/// until the outline spring settles, so a held key never queues a page render
+/// per row.
 const OUTLINE_PREVIEW_DELAY: Duration = Duration::from_millis(180);
 const OUTLINE_PREVIEW_PER_ROW: Duration = Duration::from_millis(8);
 const OUTLINE_PREVIEW_MAX_DELAY: Duration = Duration::from_millis(400);
@@ -1450,12 +1457,36 @@ impl App {
         self.request_outline_window(start, count);
     }
 
-    /// Re-center the selected row, gliding when the destination is already
-    /// inside the cached bitmap. A jump past those rows snaps instead, so the
-    /// panel never animates through a blank texture while a new window is in
-    /// flight.
-    fn center_outline_selection(&mut self) {
-        let target = self.outline_center_scroll();
+    /// Follow the selection without recentering it. The focused row moves
+    /// through the central band; once it reaches an edge the list scrolls and
+    /// the row stays pinned there. At the list ends the row stays in the edge
+    /// blank while it is used up, then is released into the band.
+    fn follow_outline_selection(&mut self, previous: usize, selected: usize) {
+        // Use the spring's destination, not its in-flight position, so a
+        // rapid Down/Up sequence behaves like moving a cursor: the view has
+        // already committed to its scroll target.
+        let basis = self
+            .outline_spring
+            .as_ref()
+            .map_or(self.outline_scroll, |spring| spring.target());
+        let (_, viewport_h) = self.viewport();
+        let target = outline_follow_scroll(
+            self.outline.len(),
+            previous,
+            selected,
+            viewport_h,
+            OUTLINE_ROW_HEIGHT,
+            self.outline_width() as f32 * OUTLINE_EDGE_BLANK_RATIO,
+            basis,
+            OUTLINE_FOCUS_BAND_RATIO,
+        );
+        self.glide_outline_to(target);
+    }
+
+    /// Move the panel toward `target`. A destination outside the cached rows
+    /// snaps and fetches a new window, so the panel never animates through a
+    /// blank texture.
+    fn glide_outline_to(&mut self, target: f32) {
         if !self.outline_target_is_cached(target) {
             // A distant jump (Home/End) would animate through rows that are
             // not in the texture. Land on the target and fetch a new window.
@@ -1548,9 +1579,12 @@ impl App {
         if self.outline.is_empty() {
             return;
         }
-        self.outline_selected = index.min(self.outline.len() - 1);
-        self.center_outline_selection();
-        self.preview_outline_selection();
+        let index = index.min(self.outline.len() - 1);
+        let previous = self.outline_selected;
+        self.outline_selected = index;
+        self.follow_outline_selection(previous, index);
+        let rows = index.abs_diff(previous).min(64) as u32;
+        self.preview_outline_selection(rows);
         self.update_title();
         self.request_redraw();
     }
@@ -1568,8 +1602,11 @@ impl App {
 
     /// Preview the selected outline target after the selection settles.
     /// Escape restores the page that was visible before the outline opened;
-    /// Enter keeps the previewed page.
-    fn preview_outline_selection(&mut self) {
+    /// Enter keeps the previewed page. `rows` is the distance the selection
+    /// moved, so a single row previews quickly while a PageDown or End jump
+    /// gives the eye time to follow the selection before the page changes.
+    /// `about_to_wait` also holds this back until the outline spring settles.
+    fn preview_outline_selection(&mut self, rows: u32) {
         self.outline_preview = None;
         if self.outline_preview_origin.is_none() {
             return;
@@ -1587,12 +1624,6 @@ impl App {
         {
             return;
         }
-        // The wait grows with the distance travelled, so a single row previews
-        // quickly while a PageDown or End jump gives the eye time to follow
-        // the selection before the page changes. `about_to_wait` also holds
-        // this back until the centering spring has settled.
-        let travel = (self.outline_center_scroll() - self.outline_scroll).abs();
-        let rows = ((travel / OUTLINE_ROW_HEIGHT as f32).ceil() as u32).min(64);
         let delay =
             (OUTLINE_PREVIEW_DELAY + OUTLINE_PREVIEW_PER_ROW * rows).min(OUTLINE_PREVIEW_MAX_DELAY);
         self.outline_preview = Some(PendingOutlinePreview {
@@ -2340,7 +2371,7 @@ impl App {
         // selection frame so closing which-key always returns focus there.
         if self.outline_open {
             self.outline_requested = None;
-            self.center_outline_selection();
+            self.ensure_outline_window();
         }
         self.update_title();
         self.request_redraw();
@@ -4509,6 +4540,80 @@ fn outline_centered_scroll(
     ideal.clamp(0.0, max)
 }
 
+/// Scroll offset that follows a selection move without recentering.
+///
+/// The focused row moves freely inside a central band. When it reaches the
+/// band edge the list scrolls just enough to pin it there, so the row stays at
+/// the same absolute screen position while the text slides underneath. At the
+/// list ends the same rule applies to the edge blank: the row is pinned at the
+/// edge position while the blank is used up, and only then is it released into
+/// the band. A short list stays centered and the row simply moves through it.
+#[allow(clippy::too_many_arguments)]
+fn outline_follow_scroll(
+    len: usize,
+    previous: usize,
+    selected: usize,
+    viewport_h: u32,
+    row_height: u32,
+    edge_blank: f32,
+    basis_scroll: f32,
+    band_ratio: f32,
+) -> f32 {
+    let viewport_h = viewport_h as f32;
+    let row_height = row_height.max(1) as f32;
+    let height = len as f32 * row_height;
+    if height <= viewport_h {
+        return -(viewport_h - height) / 2.0;
+    }
+    let last = len.saturating_sub(1);
+    let previous = previous.min(last) as f32;
+    let selected = selected.min(last) as f32;
+    let band = (viewport_h * band_ratio.clamp(0.0, 1.0)).max(0.0);
+    let band_top = (viewport_h - band) / 2.0;
+    let band_bottom = band_top + band;
+    let blank = edge_blank.max(0.0);
+    let flush_min = 0.0;
+    let flush_max = height - viewport_h;
+    let delta = (selected - previous) * row_height;
+    let focus = previous * row_height + row_height / 2.0 - basis_scroll;
+    // Where the band rule alone would put the selected row. When that target
+    // lies outside the flush range the row belongs to the edge blank; only
+    // then does the sticky rule apply. A long jump (Home/End) instead lands at
+    // the far edge through the normal band rule.
+    let band_target_top = selected * row_height + row_height / 2.0 - band_top;
+    let band_target_bottom = selected * row_height + row_height / 2.0 - band_bottom;
+
+    let mut in_edge_blank = false;
+    let mut target = if focus < band_top && band_target_top < flush_min {
+        // The row rests above the band with blank above the list. Keep it
+        // there while the list slides and that blank is used up or restored.
+        // The boundary is inclusive so reversing at the flush edge slides the
+        // list back down and restores the blank instead of releasing the row.
+        in_edge_blank = true;
+        (basis_scroll + delta).clamp(-blank, flush_min)
+    } else if focus > band_bottom && band_target_bottom > flush_max {
+        // Mirror image at the bottom: keep the row in the bottom blank while
+        // the list slides and the blank is used up or restored.
+        in_edge_blank = true;
+        (basis_scroll + delta).clamp(flush_max, flush_max + blank)
+    } else {
+        basis_scroll
+    };
+
+    // Pin the row to the band edge it is moving toward. Moving away from the
+    // band is allowed, which is how the row leaves the edge blank; while the
+    // row is in the blank the sticky rule above already decides the scroll.
+    if !in_edge_blank {
+        let moved_focus = selected * row_height + row_height / 2.0 - target;
+        if delta > 0.0 && moved_focus > band_bottom {
+            target += moved_focus - band_bottom;
+        } else if delta < 0.0 && moved_focus < band_top {
+            target += moved_focus - band_top;
+        }
+    }
+    target.clamp(-blank, flush_max + blank)
+}
+
 /// Scroll limits for manual wheel movement. A tall list stops flush with the
 /// panel at both ends; the elastic margin is reserved for focus-driven
 /// scrolling so the wheel never parks the list in blank space.
@@ -4527,7 +4632,7 @@ fn outline_scroll_limits(len: usize, viewport_h: u32, row_height: u32) -> (f32, 
 ///
 /// Blank space above the first rows and below the last ones is intentional, so
 /// only the non-blank part of the viewport has to be inside the texture. This
-/// decides whether a centering move can glide or must snap and wait for a new
+/// decides whether an outline move can glide or must snap and wait for a new
 /// window.
 fn outline_window_covers(
     scroll: f32,
@@ -5554,6 +5659,189 @@ mod tests {
             outline_centered_scroll(len, last, viewport, row, blank),
             max + blank
         ));
+    }
+
+    #[test]
+    fn outline_focus_moves_inside_the_band_without_scrolling() {
+        let row = OUTLINE_ROW_HEIGHT;
+        let viewport = 30 * row;
+        let len = 100;
+        let blank = 100.0;
+        let band = OUTLINE_FOCUS_BAND_RATIO;
+        // Row 50 sits in the middle of the viewport, inside the band.
+        let scroll = 50.0 * row as f32 + row as f32 / 2.0 - viewport as f32 / 2.0;
+        let down = outline_follow_scroll(len, 50, 51, viewport, row, blank, scroll, band);
+        assert!(close(down, scroll), "focus should move, not the list");
+        let up = outline_follow_scroll(len, 50, 49, viewport, row, blank, scroll, band);
+        assert!(close(up, scroll));
+    }
+
+    #[test]
+    fn outline_focus_pins_at_the_band_edge_while_the_list_scrolls() {
+        let row = OUTLINE_ROW_HEIGHT;
+        let viewport = 30 * row;
+        let len = 100;
+        let blank = 100.0;
+        let band = OUTLINE_FOCUS_BAND_RATIO;
+        let top = (viewport as f32 - viewport as f32 * band) / 2.0;
+        let bottom = top + viewport as f32 * band;
+        let focus =
+            |selected: usize, scroll: f32| selected as f32 * row as f32 + row as f32 / 2.0 - scroll;
+
+        // Start with row 50 pinned to the bottom of the band.
+        let scroll = 50.0 * row as f32 + row as f32 / 2.0 - bottom;
+        let target = outline_follow_scroll(len, 50, 51, viewport, row, blank, scroll, band);
+        assert!(close(target, scroll + row as f32));
+        assert!(close(focus(51, target), bottom), "focus stays put");
+
+        // Moving back up releases it from the edge into the band without
+        // scrolling the list: a cursor move, not a view move.
+        let back = outline_follow_scroll(len, 51, 50, viewport, row, blank, target, band);
+        assert!(close(back, target));
+        assert!(close(focus(50, back), bottom - row as f32));
+
+        // The same at the top edge.
+        let scroll = 50.0 * row as f32 + row as f32 / 2.0 - top;
+        let target = outline_follow_scroll(len, 50, 49, viewport, row, blank, scroll, band);
+        assert!(close(target, scroll - row as f32));
+        assert!(close(focus(49, target), top), "focus stays put");
+    }
+
+    #[test]
+    fn outline_focus_consumes_the_edge_blank_before_releasing() {
+        let row = OUTLINE_ROW_HEIGHT;
+        let viewport = 30 * row;
+        let len = 100;
+        let blank = 100.0;
+        let band = OUTLINE_FOCUS_BAND_RATIO;
+        let focus =
+            |selected: usize, scroll: f32| selected as f32 * row as f32 + row as f32 / 2.0 - scroll;
+
+        // At the top the row stays in the blank while the list slides up.
+        let mut scroll = -blank;
+        let mut focus_y = focus(0, scroll);
+        for selected in 0..3 {
+            let target = outline_follow_scroll(
+                len,
+                selected,
+                selected + 1,
+                viewport,
+                row,
+                blank,
+                scroll,
+                band,
+            );
+            assert!(
+                close(focus(selected + 1, target), focus_y),
+                "row stays put while the blank is used up"
+            );
+            assert!(target > scroll, "the list slides up");
+            scroll = target;
+            focus_y = focus(selected + 1, scroll);
+        }
+        // Once the blank is gone the row is released and moves down.
+        let target = outline_follow_scroll(len, 3, 4, viewport, row, blank, scroll, band);
+        assert!(close(target, 0.0), "the blank is used up at the flush edge");
+        assert!(focus(4, target) > focus_y, "the row is released");
+
+        // Reversing at the flush edge restores the blank while the row keeps
+        // its screen position, instead of jumping to the band edge.
+        let back = outline_follow_scroll(len, 4, 3, viewport, row, blank, target, band);
+        assert!(close(back, -(row as f32)), "the blank is restored");
+        assert!(
+            close(focus(3, back), focus(4, target)),
+            "the row stays put while the blank is restored"
+        );
+
+        // Mirror image at the bottom: the row stays in the bottom blank
+        // while the list slides down, then is released into the band.
+        let flush_max = len as f32 * row as f32 - viewport as f32;
+        let mut scroll = flush_max + blank;
+        let mut focus_y = focus(len - 1, scroll);
+        for selected in (len - 4..len - 1).rev() {
+            let target = outline_follow_scroll(
+                len,
+                selected + 1,
+                selected,
+                viewport,
+                row,
+                blank,
+                scroll,
+                band,
+            );
+            assert!(
+                close(focus(selected, target), focus_y),
+                "row stays put while the bottom blank is used up"
+            );
+            assert!(target < scroll, "the list slides down");
+            scroll = target;
+            focus_y = focus(selected, scroll);
+        }
+        let target =
+            outline_follow_scroll(len, len - 4, len - 5, viewport, row, blank, scroll, band);
+        assert!(
+            close(target, flush_max),
+            "the bottom blank is used up at the flush edge"
+        );
+        assert!(focus(len - 5, target) < focus_y, "the row is released");
+
+        // Reversing at the bottom flush edge restores the blank the same way.
+        let back = outline_follow_scroll(len, len - 5, len - 4, viewport, row, blank, target, band);
+        assert!(close(back, flush_max + row as f32), "the blank is restored");
+        assert!(
+            close(focus(len - 4, back), focus(len - 5, target)),
+            "the row stays put while the bottom blank is restored"
+        );
+    }
+
+    #[test]
+    fn outline_long_jumps_land_at_the_far_edge_not_the_near_blank() {
+        let row = OUTLINE_ROW_HEIGHT;
+        let viewport = 30 * row;
+        let len = 100;
+        let blank = 100.0;
+        let band = OUTLINE_FOCUS_BAND_RATIO;
+        let flush_max = len as f32 * row as f32 - viewport as f32;
+
+        // From the top blank, End must reach the bottom blank.
+        let end = outline_follow_scroll(len, 0, len - 1, viewport, row, blank, -blank, band);
+        assert!(close(end, flush_max + blank), "End reaches the bottom");
+
+        // From the bottom blank, Home must reach the top blank.
+        let home = outline_follow_scroll(
+            len,
+            len - 1,
+            0,
+            viewport,
+            row,
+            blank,
+            flush_max + blank,
+            band,
+        );
+        assert!(close(home, -blank), "Home reaches the top");
+    }
+
+    #[test]
+    fn short_outline_stays_centered_while_focus_moves() {
+        let row = OUTLINE_ROW_HEIGHT;
+        let viewport = 30 * row;
+        let len = 5;
+        let centered = -(viewport as f32 - len as f32 * row as f32) / 2.0;
+        for selected in 1..len {
+            assert!(close(
+                outline_follow_scroll(
+                    len,
+                    selected - 1,
+                    selected,
+                    viewport,
+                    row,
+                    100.0,
+                    centered,
+                    OUTLINE_FOCUS_BAND_RATIO,
+                ),
+                centered
+            ));
+        }
     }
 
     #[test]

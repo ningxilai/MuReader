@@ -56,9 +56,12 @@ including styleless plain-text sources, use a page-number outline.
 The outline panel takes a bounded share of the window (about 15%, clamped to
 232–360 px) so it stays usable on narrow and wide windows alike. The list rests
 flush with the panel: a list shorter than the panel is centered as a whole,
-while a longer list keeps its first and last rows at the panel edges. Focusing
-the first or last row pulls the list past that edge by about 0.618× the panel
-width, never half a viewport, and a velocity-preserving spring carries the
+while a longer list keeps its first and last rows at the panel edges. The
+focused row moves through the central 61.8% of the panel height; the list only
+scrolls when the row reaches that band, so the row keeps a fixed screen
+position while the text slides underneath. At the ends the row stays in the
+edge blank (about 0.618× the panel width) until the list has used it up, then
+is released into the band. A velocity-preserving spring carries the list
 motion, so a held key extends one glide instead of restarting it. The selection
 is a GPU overlay, so moving it never re-renders or re-uploads the outline
 texture. Moving in the outline previews the highlighted page; the wait grows
@@ -432,11 +435,14 @@ and `M-h`, `Forward` to `M-Right` and `M-l`.
 - Opening a document no longer rescales the first page. The window can settle
   a few pixels away from its pre-map size, so a strip laid out for the old size
   is discarded and the first frame uses the size the compositor actually gave.
-- Outline re-centering now uses a velocity-preserving spring and a small
-  elastic edge margin (about 0.618× the panel width) instead of centering the
-  first and last rows against half a viewport. The selection is a GPU overlay,
-  so holding a key no longer re-renders the outline bitmap, and page previews
-  wait for the motion to settle.
+- Outline navigation now follows the selection instead of re-centering every
+  row. The focused row moves through the central 61.8% of the panel and the
+  list scrolls only when it reaches that band, keeping the row at a fixed
+  screen position while the text slides. At the ends the row stays put while
+  the elastic edge blank (about 0.618× the panel width) is used up, then is
+  released. The list motion is a velocity-preserving spring, the selection is a
+  GPU overlay, so holding a key no longer re-renders the outline bitmap, and
+  page previews wait for the motion to settle.
 - Reworked the `:` command menu into a shortcut-driven action panel that keeps
   repeatable actions open and echoes the last action.
 - The `:` panel now reads the effective `[keys]` bindings, displays
