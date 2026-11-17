@@ -64,8 +64,6 @@ const TALL_LAYOUT_HEIGHT: f32 = 10_000_000.0;
 const FONT_SIZE_MIN: f32 = 8.0;
 const FONT_SIZE_MAX: f32 = 24.0;
 pub const FONT_SIZE_STEP: f32 = 1.1;
-/// Keep the four pages of a spread; each turn replaces the page that leaves.
-const PAGE_CACHE_CAPACITY: usize = 4;
 /// Outside a spread only the current page and one neighbor are useful.
 const PAGE_CACHE_SINGLE_CAPACITY: usize = 2;
 
@@ -151,6 +149,40 @@ pub enum LayoutIntent {
     /// viewport.
     #[allow(dead_code)] // Constructed by layout tests only.
     Spread,
+}
+
+/// Pages advanced by one page-turn in the two-page spread.
+///
+/// This is a reading preference, separate from [`LayoutIntent`]: the layout
+/// decides whether a spread is shown, while the turn decides how far it moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpreadTurn {
+    /// Advance one page. Consecutive spreads overlap by one page, which keeps
+    /// the reading position continuous but repeats a page on screen.
+    One,
+    /// Advance a whole pair. Consecutive spreads are disjoint (default).
+    #[default]
+    Two,
+}
+
+impl SpreadTurn {
+    /// Pages advanced by one turn.
+    pub fn pages(self) -> usize {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+        }
+    }
+
+    /// Resolve a configured page count. Only `1` selects a single-page turn;
+    /// any other value keeps the safe pair default.
+    pub fn from_pages(pages: usize) -> Self {
+        if pages == 1 {
+            Self::One
+        } else {
+            Self::Two
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,8 +485,9 @@ pub struct RenderedPage {
     pub bitmap: PageBitmap,
     /// Current page number (one-based).
     pub page: usize,
-    /// The rendered strip: one page, or up to four pages around the current
-    /// page so either direction can slide without a pre-render gap.
+    /// The rendered strip: one page, or the visible spread plus one turn of
+    /// lookahead in either direction, so a turn can slide without a pre-render
+    /// gap.
     pub pages: Vec<usize>,
     /// Rendered width of each page in `pages`.
     pub page_widths: Vec<u32>,
@@ -531,6 +564,8 @@ pub struct RenderEngine {
     /// User preference for the reading model. `spread` and `scroll` below are
     /// the effective layout resolved from this intent and the window geometry.
     layout_intent: LayoutIntent,
+    /// Pages advanced by one page-turn when a spread is active.
+    spread_turn: SpreadTurn,
     spread: bool,
     /// Single-column continuous scroll. Mutually exclusive with `spread`.
     scroll: bool,
@@ -573,9 +608,9 @@ pub struct RenderEngine {
     /// content could not be aligned (a blank page, for example).
     page_flow: HashMap<usize, Option<PageFlow>>,
     /// Recently rendered pages for the spread strip. Consecutive page turns
-    /// overlap three of the four pages, so reusing them avoids rasterizing
-    /// the whole strip on every turn. Each entry records the scale it was
-    /// rendered at because mixed page sizes can change the spread fit scale.
+    /// share most of the strip, so reusing them avoids rasterizing the whole
+    /// strip on every turn. Each entry records the scale it was rendered at
+    /// because mixed page sizes can change the spread fit scale.
     page_cache: Vec<(usize, f32, PageRender)>,
     #[cfg(test)]
     page_renders: usize,
@@ -669,6 +704,7 @@ impl RenderEngine {
             // safe single-column layout. The reader sends `Auto` when it opens
             // a book.
             layout_intent: LayoutIntent::Scroll,
+            spread_turn: SpreadTurn::Two,
             spread: false,
             scroll: false,
             scroll_before: 1,
@@ -839,6 +875,33 @@ impl RenderEngine {
         self.resolve_layout();
     }
 
+    /// Set how far one page-turn advances in a spread. The reader sends the
+    /// user's preference when it opens a document; changing it invalidates the
+    /// cached strip because its lookahead depends on the step.
+    pub fn set_spread_turn(&mut self, turn: SpreadTurn) {
+        if self.spread_turn != turn {
+            self.spread_turn = turn;
+            self.page_cache.clear();
+        }
+    }
+
+    /// Pages in a spread strip: the visible pair plus one turn of lookahead on
+    /// each side, so the reader can animate a turn from either direction.
+    fn spread_strip_pages(&self) -> usize {
+        2 * self.spread_turn.pages() + 2
+    }
+
+    /// Pages advanced by one page-turn in the current layout. Scroll mode and
+    /// a zoomed page (one page on screen, no pair) treat a page command as a
+    /// single-page jump, matching what is actually visible.
+    fn page_step(&self) -> usize {
+        if self.spread && self.fit != Fit::None {
+            self.spread_turn.pages()
+        } else {
+            1
+        }
+    }
+
     /// Resolve the effective layout before planning a strip. Auto keeps a
     /// spread only while the window can fit a comfortable pair; Scroll always
     /// uses the continuous column; Spread is the explicit test override.
@@ -900,7 +963,7 @@ impl RenderEngine {
     }
 
     pub fn next_page(&mut self) -> bool {
-        let next = self.page + 1;
+        let next = self.page.saturating_add(self.page_step());
         if let Some(count) = self.page_count {
             if next >= count {
                 return false;
@@ -914,10 +977,11 @@ impl RenderEngine {
     }
 
     pub fn prev_page(&mut self) -> bool {
-        if self.page == 0 {
+        let target = self.page.saturating_sub(self.page_step());
+        if target == self.page {
             return false;
         }
-        self.page = self.page.saturating_sub(1);
+        self.page = target;
         self.skip_blank_backward();
         true
     }
@@ -1947,11 +2011,12 @@ impl RenderEngine {
             let start = self.page.saturating_sub(before);
             (start..start + count).collect()
         } else if self.spread && self.fit != Fit::None {
-            let start = self.page.saturating_sub(1);
+            let step = self.spread_turn.pages();
+            let start = self.page.saturating_sub(step);
             if self.reflowable {
                 self.spread_page_numbers(start)
             } else {
-                vec![start, start + 1, start + 2, start + 3]
+                (start..start + self.spread_strip_pages()).collect()
             }
         } else {
             vec![self.page]
@@ -1968,19 +2033,19 @@ impl RenderEngine {
     /// a slot in the strip. The scan is bounded: a pathological run of blanks
     /// must not turn one render into a whole-document walk.
     fn spread_page_numbers(&self, start: usize) -> Vec<usize> {
-        const SPREAD_PAGES: usize = 4;
+        let wanted = self.spread_strip_pages();
         const SPREAD_SCAN_LIMIT: usize = 64;
         let end = self
             .page_count
             .unwrap_or(usize::MAX)
             .min(start.saturating_add(SPREAD_SCAN_LIMIT));
-        let mut numbers = Vec::with_capacity(SPREAD_PAGES);
+        let mut numbers = Vec::with_capacity(wanted);
         for page_no in start..end {
             if self.page_is_blank(page_no) {
                 continue;
             }
             numbers.push(page_no);
-            if numbers.len() == SPREAD_PAGES {
+            if numbers.len() == wanted {
                 break;
             }
         }
@@ -1988,7 +2053,7 @@ impl RenderEngine {
             // Every candidate was blank (or the window starts past the end).
             // Render the requested pages anyway so the worker still reports a
             // focus page and its geometry.
-            return (start..start + SPREAD_PAGES).collect();
+            return (start..start + wanted).collect();
         }
         numbers
     }
@@ -2251,7 +2316,7 @@ impl RenderEngine {
             // A scroll strip references every page in its window at once.
             self.scroll_strip_pages()
         } else if self.spread && self.fit != Fit::None {
-            PAGE_CACHE_CAPACITY
+            self.spread_strip_pages()
         } else {
             PAGE_CACHE_SINGLE_CAPACITY
         }
@@ -3332,6 +3397,9 @@ mod tests {
         let mut engine = RenderEngine::open(&path, catalog, None, false).unwrap();
         engine.set_viewport(2400, 900);
         engine.set_layout_intent(LayoutIntent::Spread);
+        // This test follows one-page turns; the default pair turn has its own
+        // coverage in `spread_turn_selects_the_page_step`.
+        engine.set_spread_turn(SpreadTurn::One);
 
         let images = engine.render().unwrap();
         assert_eq!(images.page, 1);
@@ -3376,7 +3444,7 @@ mod tests {
         engine.set_layout_intent(LayoutIntent::Spread);
         engine.set_viewport(2400, 900);
         let spread = engine.render().unwrap();
-        assert_eq!(spread.pages, vec![1, 2, 3, 4]);
+        assert_eq!(spread.pages, vec![1, 2, 3, 4, 5, 6]);
         let single_width = spread.page_widths[0];
         let single_height = spread.bitmap.height;
         assert_eq!(spread.gap, spread_gap(single_width));
@@ -3384,7 +3452,7 @@ mod tests {
 
         engine.set_viewport(single_width * 2, 900);
         let tight = engine.render().unwrap();
-        assert_eq!(tight.pages, vec![1, 2, 3, 4]);
+        assert_eq!(tight.pages, vec![1, 2, 3, 4, 5, 6]);
         assert!(tight.page_widths[0] <= single_width);
         assert_eq!(
             tight.gap,
@@ -3419,32 +3487,83 @@ mod tests {
         let narrow_width = single_width + 200;
         engine.set_viewport(narrow_width, 900);
         let narrow = engine.render().unwrap();
-        assert_eq!(narrow.pages, vec![1, 2, 3, 4]);
+        assert_eq!(narrow.pages, vec![1, 2, 3, 4, 5, 6]);
         assert!(narrow.page_widths[0] < single_width);
         assert!(narrow.page_widths[0].saturating_mul(2) <= narrow_width);
         assert_eq!(narrow.gap, spread_gap(narrow.page_widths[0]));
         assert!(narrow.gap > 0);
 
+        // The default pair turn advances two pages at a time.
         assert!(engine.next_page());
         let next = engine.render().unwrap();
-        assert_eq!(next.page, 2);
-        assert_eq!(next.pages, vec![1, 2, 3, 4]);
+        assert_eq!(next.page, 3);
+        assert_eq!(next.pages, vec![1, 2, 3, 4, 5, 6]);
         assert!(engine.prev_page());
         let prev = engine.render().unwrap();
         assert_eq!(prev.page, 1);
-        assert_eq!(prev.pages, vec![1, 2, 3, 4]);
+        assert_eq!(prev.pages, vec![1, 2, 3, 4, 5, 6]);
 
         engine.set_scale(2.0);
         let zoomed = engine.render().unwrap();
         assert_eq!(
             zoomed.pages,
             vec![1],
-            "an explicit zoom must not render a four-page strip"
+            "an explicit zoom must not render a paged strip"
         );
         engine.fit_page();
         let fitted = engine.render().unwrap();
         assert_eq!(fitted.fit, Fit::Page);
-        assert_eq!(fitted.pages, vec![1, 2, 3, 4]);
+        assert_eq!(fitted.pages, vec![1, 2, 3, 4, 5, 6]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spread_turn_selects_the_page_step() {
+        let _guard = doc_test_guard();
+        let dir = test_dir("spread-turn");
+        let path = dir.join("sample.html");
+        let mut html = String::from("<!doctype html><html><body>");
+        for i in 0..160 {
+            html.push_str(&format!(
+                "<p>Paragraph {i}. Lorem ipsum dolor sit amet, consectetur adipiscing elit.</p>"
+            ));
+        }
+        html.push_str("</body></html>");
+        std::fs::write(&path, html).unwrap();
+
+        let catalog = Arc::new(crate::fonts::FontCatalog::new(None).unwrap());
+        mupdf::set_font_loader(crate::fonts::EpubFontLoader::new(catalog.clone()));
+        let mut engine = RenderEngine::open(&path, catalog, None, false).unwrap();
+        engine.set_viewport(2400, 900);
+        engine.set_layout_intent(LayoutIntent::Spread);
+
+        // Default: a turn advances the whole pair. The strip keeps the visible
+        // pair plus one pair of lookahead on each side, and the first spread
+        // still starts at page one.
+        assert_eq!(engine.spread_turn, SpreadTurn::Two);
+        let first = engine.render().unwrap();
+        assert_eq!(first.pages, vec![1, 2, 3, 4, 5, 6]);
+        assert!(engine.next_page());
+        let next = engine.render().unwrap();
+        assert_eq!(next.page, 3);
+        assert_eq!(next.pages, vec![1, 2, 3, 4, 5, 6]);
+        assert!(engine.prev_page());
+        let prev = engine.render().unwrap();
+        assert_eq!(prev.page, 1);
+
+        // A single-page turn overlaps consecutive spreads by one page.
+        engine.set_spread_turn(SpreadTurn::One);
+        let one = engine.render().unwrap();
+        assert_eq!(one.pages, vec![1, 2, 3, 4]);
+        assert!(engine.next_page());
+        let one_next = engine.render().unwrap();
+        assert_eq!(one_next.page, 2);
+        assert_eq!(one_next.pages, vec![1, 2, 3, 4]);
+        assert!(engine.next_page());
+        let one_more = engine.render().unwrap();
+        assert_eq!(one_more.page, 3);
+        assert_eq!(one_more.pages, vec![2, 3, 4, 5]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3478,7 +3597,7 @@ mod tests {
         engine.set_viewport(2400, 900);
         let wide = engine.render().unwrap();
         assert_eq!(wide.layout, Layout::Spread);
-        assert_eq!(wide.pages, vec![1, 2, 3, 4]);
+        assert_eq!(wide.pages, vec![1, 2, 3, 4, 5, 6]);
 
         // The intent never changed, so shrinking returns to scroll.
         engine.set_viewport(700, 900);
@@ -4223,6 +4342,9 @@ mod tests {
         let mut engine = RenderEngine::open(&path, catalog, None, false).unwrap();
         engine.set_viewport(2400, 900);
         engine.set_layout_intent(LayoutIntent::Spread);
+        // The cache test is about one-page shifts between overlapping
+        // spreads, so pin the single-page turn.
+        engine.set_spread_turn(SpreadTurn::One);
 
         let first = engine.render().unwrap();
         assert_eq!(first.pages, vec![1, 2, 3, 4]);

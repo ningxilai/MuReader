@@ -13,12 +13,15 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::document::SpreadTurn;
+
 const DEFAULT_CONFIG: &str = include_str!("../config.toml");
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub animation: AnimationConfig,
+    pub reading: ReadingConfig,
     pub reflowable: ReflowableConfig,
     pub perfect_palette: PerfectPaletteConfig,
     pub progress: ProgressConfig,
@@ -43,6 +46,33 @@ impl Default for AnimationConfig {
             page_turn_ms: 320,
             window_fit_ms: 120,
         }
+    }
+}
+
+/// Reading-model preferences that do not belong to a document's style or to
+/// animation timing.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ReadingConfig {
+    /// Pages advanced by one page-turn in the two-page spread. `2` (default)
+    /// keeps consecutive spreads on disjoint pairs; `1` lets them overlap by
+    /// one page. Other values fall back to `2`.
+    pub spread_turn_pages: usize,
+}
+
+impl Default for ReadingConfig {
+    fn default() -> Self {
+        Self {
+            spread_turn_pages: 2,
+        }
+    }
+}
+
+impl ReadingConfig {
+    /// Normalized page-turn step. Keeping the conversion here means the rest
+    /// of the program never has to validate a raw config integer.
+    pub fn spread_turn(&self) -> SpreadTurn {
+        SpreadTurn::from_pages(self.spread_turn_pages)
     }
 }
 
@@ -288,6 +318,8 @@ next_page = "n"
         let config: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
         assert_eq!(config.animation.page_turn_ms, 320);
         assert_eq!(config.animation.window_fit_ms, 120);
+        assert_eq!(config.reading.spread_turn_pages, 2);
+        assert_eq!(config.reading.spread_turn(), SpreadTurn::Two);
         assert_eq!(config.reflowable.css(), None);
         assert_eq!(config.reflowable.css_file(), None);
         assert!(config.reflowable.pretty);
@@ -316,6 +348,40 @@ window_fit_ms = 80
         .unwrap();
         assert_eq!(config.animation.page_turn_ms, 500);
         assert_eq!(config.animation.window_fit_ms, 80);
+    }
+
+    #[test]
+    fn spread_turn_pages_selects_a_single_or_paired_turn() {
+        let config: Config = toml::from_str(
+            r#"
+[reading]
+spread_turn_pages = 1
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.reading.spread_turn(), SpreadTurn::One);
+
+        let config: Config = toml::from_str(
+            r#"
+[reading]
+spread_turn_pages = 2
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.reading.spread_turn(), SpreadTurn::Two);
+
+        // Unsupported values keep the safe pair default instead of producing
+        // a zero-page turn or an out-of-range strip.
+        for pages in [0, 3, 99] {
+            let config: Config = toml::from_str(&format!(
+                r#"
+[reading]
+spread_turn_pages = {pages}
+"#
+            ))
+            .unwrap();
+            assert_eq!(config.reading.spread_turn(), SpreadTurn::Two);
+        }
     }
 
     #[test]

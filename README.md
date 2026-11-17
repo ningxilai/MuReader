@@ -118,6 +118,9 @@ process attached to the terminal for debugging.
 page_turn_ms = 320
 window_fit_ms = 120
 
+[reading]
+spread_turn_pages = 2
+
 [reflowable]
 pretty = true
 
@@ -150,6 +153,13 @@ fallback for tiled bitmaps or mismatched spread widths. `window_fit_ms`
 debounces re-layout after a window resize: the existing page is scaled to fit
 the new window immediately, then re-rendered after the delay. Set it to `0` for
 the fastest response (one frame).
+
+`spread_turn_pages` selects how far one page-turn advances in the two-page
+spread. `2` (the default) moves to the next disjoint pair, so pages `1–2` are
+followed by `3–4`; `1` advances a single page and lets consecutive spreads
+overlap, so `1–2` is followed by `2–3`, which keeps a page on screen across the
+turn. Other values fall back to `2`. The worker and the local slide animation
+read the same value, so a turn's animation always matches the page it lands on.
 
 The reader starts in a two-page spread whenever the window fits a comfortable
 pair. `toggle_spread` switches between that paged spread and a single-column
@@ -188,9 +198,9 @@ stopping abruptly. Inertia is spent only against the preloaded strip and never
 travels more than one viewport height, so it cannot outrun the render buffer or
 throw the eye past the text it was following. Paged spreads disable pixel
 scrolling entirely: vertical wheel and trackpad motion is ignored there,
-while a horizontal swipe turns exactly one page per gesture; holding Shift
+while a horizontal swipe turns exactly one spread per gesture; holding Shift
 turns a vertical wheel into that sideways gesture. Key and screen steps turn
-whole pages.
+whole spreads.
 Continuous scroll works for fixed-layout documents such as PDFs as well
 as reflowable ones. In a reflowable document, a page that holds only an
 illustration is drawn as the illustration itself: MuPDF still lays it out on
@@ -323,6 +333,15 @@ and `M-h`, `Forward` to `M-Right` and `M-l`.
 
 ### Unreleased
 
+- Two-page spreads now take a `[reading] spread_turn_pages` preference. `2`
+  (the default) turns to the next disjoint pair; `1` advances a single page so
+  consecutive spreads overlap by one. The worker's navigation and the reader's
+  slide animation share the same value, and the rendered strip grows with the
+  step so a turn still has one step of lookahead on each side. Unsupported
+  values fall back to `2`.
+- The outline's focused row and its selection overlay now derive from one
+  rounded scroll offset instead of truncating each independently, so the row
+  and band stay aligned and the glide no longer carries a one-pixel bias.
 - Per-document styling now lives in an auto-generated sidecar at
   `$XDG_DATA_HOME/mureader/css/<name>-<sha256>.css`, keyed by the document's
   SHA-256. EPUB uses its embedded title for the readable part of the name;
@@ -342,14 +361,14 @@ and `M-h`, `Forward` to `M-Right` and `M-l`.
 - A paged spread keeps its page-turn animation when both visible pages are
   illustrations. Blank reflow pages used to shorten the rendered strip to the
   two visible pages, leaving no lookahead for the turn; the spread now scans
-  past blank pages until it holds four non-blank pages. A window too narrow
+  past blank pages until it holds a full non-blank strip. A window too narrow
   for a comfortable pair now reliably falls back to continuous scroll instead
   of keeping a cramped single paged column, and that decision no longer
   depends on how many pages the strip happens to contain.
 - Paged spreads no longer turn pages from vertical wheel or trackpad motion.
   A paged spread has nothing to scroll, so vertical input is ignored and a
-  horizontal swipe turns exactly one page per gesture; key and screen steps
-  still turn whole pages. The previous scroll-distance quantizer could make
+  horizontal swipe turns exactly one spread per gesture; key and screen steps
+  still turn whole spreads. The previous scroll-distance quantizer could make
   two short flicks flip one page, which read as scrolling rather than paging.
 - Continuous scroll now glides between positions at pixel granularity instead
   of teleporting on each key press. Wheel notches and `Down`/`Up`, `Space`,

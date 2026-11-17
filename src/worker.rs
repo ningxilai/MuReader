@@ -15,7 +15,7 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::document::{
     Fit, LayoutIntent, OutlineEntry, PageBitmap, RenderEngine, RenderedPage, SearchScope,
-    ZOOM_IN_FACTOR, ZOOM_OUT_FACTOR,
+    SpreadTurn, ZOOM_IN_FACTOR, ZOOM_OUT_FACTOR,
 };
 use crate::fonts::FontCatalog;
 use crate::theme::OutlineStyle;
@@ -41,6 +41,7 @@ pub enum Command {
         page: Option<usize>,
         background: u32,
         layout: LayoutIntent,
+        spread_turn: SpreadTurn,
     },
     NextPage,
     PrevPage,
@@ -159,6 +160,7 @@ fn run(
                 page,
                 background,
                 layout,
+                spread_turn,
             } => {
                 let mut opened = match RenderEngine::open_with_document_css(
                     &path,
@@ -176,6 +178,7 @@ fn run(
                 opened.set_background(background);
                 opened.set_viewport(viewport.0, viewport.1);
                 opened.set_layout_intent(layout);
+                opened.set_spread_turn(spread_turn);
                 if let Some(page) = page {
                     opened.goto_page(page);
                 }

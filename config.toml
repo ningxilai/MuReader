@@ -15,6 +15,13 @@ page_turn_ms = 320
 # immediately while dragging.
 window_fit_ms = 120
 
+[reading]
+# Pages advanced by one page-turn in the two-page spread.
+#   2 (default) - keep consecutive spreads on disjoint pairs
+#   1           - let consecutive spreads overlap by one page
+# Other values fall back to 2.
+spread_turn_pages = 2
+
 [reflowable]
 # Per-document styles are not configured here. On first open MuReader writes a
 # sidecar stylesheet at

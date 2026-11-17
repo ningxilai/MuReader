@@ -58,8 +58,8 @@ use clipboard::{ClipboardHandle, ClipboardNotice};
 use config::Config;
 use document::{
     scroll_side_margin, Fit, HighlightRect, Layout, LayoutIntent, LinkTarget, OutlineEntry,
-    PageBitmap, RenderedLink, RenderedPage, SearchScope, TextLayer, TextSelection, FONT_SIZE_STEP,
-    MARGIN, MAX_SCALE, MIN_SCALE, ZOOM_IN_FACTOR, ZOOM_OUT_FACTOR,
+    PageBitmap, RenderedLink, RenderedPage, SearchScope, SpreadTurn, TextLayer, TextSelection,
+    FONT_SIZE_STEP, MARGIN, MAX_SCALE, MIN_SCALE, ZOOM_IN_FACTOR, ZOOM_OUT_FACTOR,
 };
 use fontdb::Weight;
 use fonts::{EpubFontLoader, FontCatalog};
@@ -678,6 +678,10 @@ struct App {
     pretty_text: bool,
     page_turn_duration: Duration,
     window_fit_duration: Duration,
+    /// Pages advanced by one page-turn in the paged spread. The worker gets
+    /// the same value when the document opens, so navigation and the local
+    /// slide animation stay in step.
+    spread_turn: SpreadTurn,
     pending_viewport: Option<Instant>,
     resize_preview: bool,
     last_viewport_sent: Option<(u32, u32)>,
@@ -710,6 +714,7 @@ impl App {
         pretty_text: bool,
         page_turn_duration: Duration,
         window_fit_duration: Duration,
+        spread_turn: SpreadTurn,
         progress_limit: usize,
     ) -> Self {
         let progress = ProgressStore::load(progress_limit);
@@ -808,6 +813,7 @@ impl App {
             pretty_text,
             page_turn_duration,
             window_fit_duration,
+            spread_turn,
             pending_viewport: None,
             resize_preview: false,
             last_viewport_sent: None,
@@ -3456,19 +3462,24 @@ impl App {
         if self.layout != Layout::Spread {
             return false;
         }
+        let step = self.spread_turn.pages();
         match direction {
             TurnDirection::Next => {
-                self.window_index + 2 < self.page_widths.len()
-                    && self.page_count.is_none_or(|count| self.page < count)
+                // The destination spread needs both of its pages in the strip.
+                self.window_index + step + 1 < self.page_widths.len()
+                    && self
+                        .page_count
+                        .is_none_or(|count| self.page + step <= count)
             }
-            TurnDirection::Prev => self.window_index > 0 && self.page > 1,
+            TurnDirection::Prev => self.window_index >= step && self.page > step,
         }
     }
 
     fn start_slide(&mut self, direction: TurnDirection) {
+        let step = self.spread_turn.pages();
         let target_index = match direction {
-            TurnDirection::Next => self.window_index + 1,
-            TurnDirection::Prev => self.window_index - 1,
+            TurnDirection::Next => self.window_index + step,
+            TurnDirection::Prev => self.window_index - step,
         };
         let from = self.spread_offset;
         let to = self.offset_for_index(target_index);
@@ -4280,6 +4291,7 @@ impl ApplicationHandler<UserEvent> for App {
             page: self.resume_page,
             background: self.theme.window,
             layout: self.layout_intent,
+            spread_turn: self.spread_turn,
         });
         self.worker = Some(worker);
 
@@ -5169,6 +5181,7 @@ fn run(path: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
         config.reflowable.pretty,
         Duration::from_millis(config.animation.page_turn_ms),
         Duration::from_millis(config.animation.window_fit_ms),
+        config.reading.spread_turn(),
         config.progress.max_documents,
     );
     event_loop.run_app(&mut app)?;
