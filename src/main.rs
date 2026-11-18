@@ -1076,6 +1076,29 @@ impl App {
         }
     }
 
+    /// Persist the document mark and the outline section that contains the
+    /// reading page. Outline previews move the worker without committing a
+    /// position, so they are skipped.
+    ///
+    /// The section chain is written deepest first. Updating the ancestors too
+    /// means jumping to a chapter resumes where the reader last was anywhere
+    /// inside it, not only where its own text ended.
+    fn record_reading(&mut self, page: usize) {
+        if page == 0 || self.outline_open || self.recorded_page == Some(page) {
+            return;
+        }
+        let page_count = self.page_count.unwrap_or(0);
+        let mut sections = Vec::new();
+        let mut index = outline_entry_for_page(&self.outline, page);
+        while let Some(current) = index {
+            sections.push((outline_key(&self.outline, current), page));
+            index = outline_parent_index(&self.outline, current);
+        }
+        self.progress
+            .record_position(&self.path, page, page_count, &sections);
+        self.recorded_page = Some(page);
+    }
+
     fn scroll_anchor_index(&self) -> usize {
         self.pages
             .iter()
@@ -1147,10 +1170,7 @@ impl App {
         self.maybe_prefetch_scroll();
         let page = self.reading_page();
         if self.recorded_page != Some(page) {
-            if !self.outline_open {
-                self.progress.record(&self.path, page);
-                self.recorded_page = Some(page);
-            }
+            self.record_reading(page);
             // During a glide this runs once per page, not once per frame: the
             // title only depends on the reading page.
             self.update_title();
@@ -1606,6 +1626,31 @@ impl App {
         }
     }
 
+    /// Resolve the page for an outline entry: the origin page for the entry
+    /// the outline opened in, else its remembered section position, else its
+    /// own destination.
+    fn outline_target(&self, index: usize) -> Option<usize> {
+        outline_target_page(
+            &self.outline,
+            index,
+            self.outline_origin_entry,
+            self.outline_preview_origin,
+            self.outline_section_page(index),
+            self.page_count,
+        )
+    }
+
+    /// Remembered position for one outline section, scaled to the document
+    /// length the reader is seeing now.
+    fn outline_section_page(&self, index: usize) -> Option<usize> {
+        if self.outline.is_empty() {
+            return None;
+        }
+        let key = outline_key(&self.outline, index);
+        self.progress
+            .section_page(&self.path, &key, self.page_count)
+    }
+
     /// Preview the selected outline target after the selection settles.
     /// Escape restores the page that was visible before the outline opened;
     /// Enter keeps the previewed page. `rows` is the distance the selection
@@ -1617,12 +1662,7 @@ impl App {
         if self.outline_preview_origin.is_none() {
             return;
         }
-        let Some(page) = outline_target_page(
-            &self.outline,
-            self.outline_selected,
-            self.outline_origin_entry,
-            self.outline_preview_origin,
-        ) else {
+        let Some(page) = self.outline_target(self.outline_selected) else {
             return;
         };
         if page == self.reading_page()
@@ -1641,12 +1681,7 @@ impl App {
     fn activate_outline(&mut self) {
         self.finish_animation();
         self.outline_preview = None;
-        let page = outline_target_page(
-            &self.outline,
-            self.outline_selected,
-            self.outline_origin_entry,
-            self.outline_preview_origin,
-        );
+        let page = self.outline_target(self.outline_selected);
         if let Some(page) = page {
             if let Some(origin) = self.outline_preview_origin.take() {
                 if origin != page {
@@ -1836,11 +1871,7 @@ impl App {
         self.scroll_in_page = 0.0;
         self.scroll_pending = 0.0;
         self.scroll_direction = 1;
-        let reading = self.reading_page();
-        if !self.outline_open && self.recorded_page != Some(reading) {
-            self.progress.record(&self.path, reading);
-            self.recorded_page = Some(reading);
-        }
+        self.record_reading(self.reading_page());
         self.update_title();
         self.request_redraw();
     }
@@ -2098,14 +2129,10 @@ impl App {
             if entry.title.chars().count() > 80 {
                 title.push('…');
             }
-            let page = outline_target_page(
-                &self.outline,
-                index,
-                self.outline_origin_entry,
-                self.outline_preview_origin,
-            )
-            .map(|page| format!(" — p. {page}"))
-            .unwrap_or_default();
+            let page = self
+                .outline_target(index)
+                .map(|page| format!(" — p. {page}"))
+                .unwrap_or_default();
             window.set_title(&format!(
                 "{name} — Outline {}/{}{page} — {title}",
                 index + 1,
@@ -3413,11 +3440,7 @@ impl App {
         }
         // Outline entries are previews until Enter keeps them, so only a
         // settled page belongs in the progress file.
-        let reading_page = self.reading_page();
-        if !self.outline_open && self.recorded_page != Some(reading_page) {
-            self.progress.record(&self.path, reading_page);
-            self.recorded_page = Some(reading_page);
-        }
+        self.record_reading(self.reading_page());
         self.update_title();
         self.request_redraw();
     }
@@ -4778,6 +4801,29 @@ fn outline_parent_index(outline: &[OutlineEntry], index: usize) -> Option<usize>
         .rposition(|entry| entry.depth < depth)
 }
 
+/// Stable key for an outline entry: its ancestor index path (`0/2/1`).
+///
+/// Page numbers shift when a reflowable document is laid out at another size,
+/// but the table of contents keeps its order, so the index path survives a
+/// reflow and a restart. Keys carry no spaces, which keeps the progress file
+/// line-oriented.
+fn outline_key(outline: &[OutlineEntry], index: usize) -> String {
+    if index >= outline.len() {
+        return String::new();
+    }
+    let mut path = vec![index];
+    let mut parent = outline_parent_index(outline, index);
+    while let Some(current) = parent {
+        path.push(current);
+        parent = outline_parent_index(outline, current);
+    }
+    path.reverse();
+    path.iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// First page of the node at `index`. A node without its own destination
 /// starts where its first descendant starts.
 fn outline_node_first_page(outline: &[OutlineEntry], index: usize) -> Option<usize> {
@@ -4873,22 +4919,49 @@ fn outline_selection_for_page(outline: &[OutlineEntry], page: usize) -> usize {
         .unwrap_or(0)
 }
 
-/// Page to show for an outline entry. The entry that contains the page where
-/// the outline was opened resolves to that remembered page, so leaving the
-/// chapter and coming back does not drop the reader at the chapter's first
-/// page.
+/// Page to show for an outline entry.
+///
+/// Priority: the page where the outline opened (for the entry that contains
+/// it), then the position remembered for this section, then the entry's own
+/// destination. Entries without their own page fall back to their first
+/// descendant, so a structural heading is still navigable.
 fn outline_target_page(
     outline: &[OutlineEntry],
     index: usize,
     origin_entry: Option<usize>,
     origin_page: Option<usize>,
+    section_page: Option<usize>,
+    page_count: Option<usize>,
 ) -> Option<usize> {
     if origin_entry == Some(index) {
         if let Some(origin) = origin_page {
             return Some(origin);
         }
     }
-    outline.get(index).and_then(|entry| entry.page)
+    if let Some(page) = section_page {
+        return Some(clamp_outline_page(outline, index, page, page_count));
+    }
+    outline.get(index).and_then(|entry| {
+        entry
+            .page
+            .or_else(|| outline_node_first_page(outline, index))
+    })
+}
+
+/// Keep a remembered section position inside that section's page range.
+/// A reflow changes the page count, so a stored page can point past the end
+/// of its section even after proportional scaling; clamping keeps a stale
+/// mark from jumping into a later chapter.
+fn clamp_outline_page(
+    outline: &[OutlineEntry],
+    index: usize,
+    page: usize,
+    page_count: Option<usize>,
+) -> usize {
+    let Some(range) = outline_node_range(outline, index, page_count.unwrap_or(usize::MAX)) else {
+        return page.max(1);
+    };
+    page.max(range.first).min(range.last)
 }
 
 /// Live previews are cheap at fit-page scale. At an explicit zoom the page
@@ -5951,7 +6024,10 @@ mod tests {
         // selects the first chapter and targets its own page.
         assert_eq!(outline_entry_for_page(&outline, 0), None);
         assert_eq!(outline_selection_for_page(&outline, 0), 0);
-        assert_eq!(outline_target_page(&outline, 0, None, Some(0)), Some(1));
+        assert_eq!(
+            outline_target_page(&outline, 0, None, Some(0), None, None),
+            Some(1)
+        );
     }
 
     #[test]
@@ -5963,27 +6039,96 @@ mod tests {
         // The origin entry resolves to the exact page where the outline
         // opened, while other entries keep their own destination.
         assert_eq!(
-            outline_target_page(&outline, origin, Some(origin), Some(105)),
+            outline_target_page(&outline, origin, Some(origin), Some(105), None, None),
             Some(105)
         );
         assert_eq!(
-            outline_target_page(&outline, 2, Some(origin), Some(105)),
+            outline_target_page(&outline, 2, Some(origin), Some(105), None, None),
             Some(200)
         );
 
         // Focusing another chapter and returning must not fall back to the
         // origin chapter's first page.
-        let _ = outline_target_page(&outline, 2, Some(origin), Some(105));
+        let _ = outline_target_page(&outline, 2, Some(origin), Some(105), None, None);
         assert_eq!(
-            outline_target_page(&outline, origin, Some(origin), Some(105)),
+            outline_target_page(&outline, origin, Some(origin), Some(105), None, None),
             Some(105)
         );
 
         // Without a remembered origin the entry's own page is used.
-        assert_eq!(outline_target_page(&outline, origin, None, None), Some(100));
         assert_eq!(
-            outline_target_page(&outline, 99, Some(origin), Some(105)),
+            outline_target_page(&outline, origin, None, None, None, None),
+            Some(100)
+        );
+        assert_eq!(
+            outline_target_page(&outline, 99, Some(origin), Some(105), None, None),
             None
+        );
+    }
+
+    #[test]
+    fn outline_key_is_the_ancestor_index_path() {
+        let outline = nested_outline_entries();
+        assert_eq!(outline_key(&outline, 0), "0");
+        assert_eq!(outline_key(&outline, 1), "0/1");
+        assert_eq!(outline_key(&outline, 2), "0/1/2");
+        assert_eq!(outline_key(&outline, 4), "0/4");
+        assert_eq!(outline_key(&outline, 5), "5");
+        assert_eq!(outline_key(&outline, 6), "5/6");
+        assert_eq!(outline_key(&outline, 99), "");
+    }
+
+    #[test]
+    fn outline_section_record_overrides_the_chapter_start() {
+        let outline = nested_outline_entries();
+        // Section 1.2 starts at page 8 and owns pages 8 through 11.
+        assert_eq!(
+            outline_target_page(&outline, 3, None, None, Some(10), Some(30)),
+            Some(10)
+        );
+        // A stale page past the section is clamped back into its range.
+        assert_eq!(
+            outline_target_page(&outline, 3, None, None, Some(25), Some(30)),
+            Some(11)
+        );
+        // Without a record the entry's own destination is used.
+        assert_eq!(
+            outline_target_page(&outline, 3, None, None, None, Some(30)),
+            Some(8)
+        );
+        // The origin page still wins for the entry the outline opened in.
+        assert_eq!(
+            outline_target_page(&outline, 3, Some(3), Some(9), Some(10), Some(30)),
+            Some(9)
+        );
+        // A parent keeps the last position reached anywhere in its subtree.
+        assert_eq!(
+            outline_target_page(&outline, 1, None, None, Some(6), Some(30)),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn outline_target_falls_back_to_the_first_descendant() {
+        let outline = vec![
+            OutlineEntry {
+                title: "part".to_string(),
+                page: None,
+                depth: 0,
+            },
+            OutlineEntry {
+                title: "chapter".to_string(),
+                page: Some(4),
+                depth: 1,
+            },
+        ];
+        assert_eq!(
+            outline_target_page(&outline, 0, None, None, None, Some(20)),
+            Some(4)
+        );
+        assert_eq!(
+            outline_target_page(&outline, 0, None, None, Some(7), Some(20)),
+            Some(7)
         );
     }
 

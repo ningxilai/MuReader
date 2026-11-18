@@ -67,7 +67,10 @@ is a GPU overlay, so moving it never re-renders or re-uploads the outline
 texture. Moving in the outline previews the highlighted page; the wait grows
 with the jump and does not begin until the spring settles. Enter keeps the
 previewed page, and Escape restores the page that was visible before the
-outline opened.
+outline opened. Each section remembers the last page read inside it, so
+following an outline entry returns to that position rather than to the
+section's first page; a section without a record falls back to its destination,
+and a heading without one uses its first descendant.
 
 Supported inputs depend on MuPDF: PDF, EPUB, MOBI, FB2, XPS/OXPS, CBZ, SVG,
 HTML, Office formats such as DOCX/XLSX/PPTX, and common images. `txt` and
@@ -97,15 +100,32 @@ so spaces need no quoting:
 # MuReader reading progress.
 # Written automatically; lines starting with ' are file marks stored
 # newest first: '<page> <path>.
+# Lines starting with + belong to the file mark above them and store
+# an outline section: '+<page> <pages> <key>.
 '42 /home/user/Documents/book.pdf
++40 377 0/2
++12 377 0/2/1
 '7 /home/user/Documents/notes.epub
 ```
+
+Every outline section keeps its own reading record, so a chapter, part, or
+section resumes where it was last read instead of at its first page. A position
+is written for the current section and for all of its ancestors, so a parent
+resumes where the reader last was anywhere in its subtree. Records are attached
+to the file mark as `+<page> <pages> <key>` lines; the key is the section's
+outline index path (`0/2`), which survives a restart and a reflow because it does
+not depend on page numbers. Older MuReader versions ignore these lines, and a
+missing record simply falls back to the section's own destination. When a
+reflow changes the page count, a stored section page is scaled proportionally
+and clamped to that section's page range, so a stale mark cannot jump into a
+later chapter.
 
 Only settled pages are recorded: outline previews do not overwrite progress
 until they are committed. The file is rewritten atomically with mode `0600`.
 `progress.max_documents` controls how many documents are remembered (default
 `100`); the oldest entry is dropped when the limit is reached, and `0` disables
-reading progress.
+reading progress. At most 1024 section records are kept per document, newest
+first.
 
 ## Configuration
 
@@ -333,6 +353,13 @@ and `M-h`, `Forward` to `M-Right` and `M-l`.
 
 ### Unreleased
 
+- Each outline section now keeps its own reading record. A position is stored
+  for the section under the reading page and for its ancestors, so following an
+  outline entry resumes where that section was last read instead of at its
+  first page. Records live in the progress file as `+<page> <pages> <key>`
+  lines under their document mark, keyed by the outline index path so they
+  survive restarts and reflows; a changed page count scales the stored page and
+  clamps it to the section's range.
 - Two-page spreads now take a `[reading] spread_turn_pages` preference. `2`
   (the default) turns to the next disjoint pair; `1` advances a single page so
   consecutive spreads overlap by one. The worker's navigation and the reader's
