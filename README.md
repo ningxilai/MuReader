@@ -79,6 +79,14 @@ reStructuredText, Org, AsciiDoc, and LaTeX are not supported because MuPDF has
 no handler for them; log files are excluded as well because they are machine
 output rather than readable documents. Showing any of these as raw text would
 be misleading.
+
+Fixed-layout vertical text (縦書き) renders as the publisher laid it out.
+Selection and copying follow the columns, and search matches multi-character
+queries even though MuPDF's text extractor reports one glyph per line in
+vertical mode. Reflowable formats remain horizontal: MuPDF's HTML engine has no
+`writing-mode` support, so a vertical EPUB or HTML source is laid out
+horizontally rather than as vertical text.
+
 `Reset view` (`0`) discards an explicit zoom and fits the page again.
 
 MuReader creates one native window and needs no compositor socket. On Wayland
@@ -353,6 +361,14 @@ and `M-h`, `Forward` to `M-Right` and `M-l`.
 
 ### Unreleased
 
+- Fixed-layout vertical text (縦書き) now works for selection, copying, and
+  search. Text lines carry their writing direction, so hit testing follows the
+  column instead of the nearest row, and copied text joins glyphs inside a
+  column while keeping column breaks. MuPDF's structured-text device emits one
+  glyph per line in vertical mode, which made its own multi-character search
+  fail; a column-aware fallback now groups those glyphs for page and book
+  search, including PDFs whose producer positions each glyph without a vertical
+  font. Rendering was already correct because pages are rasterized.
 - Each outline section now keeps its own reading record. A position is stored
   for the section under the reading page and for its ancestors, so following an
   outline entry resumes where that section was last read instead of at its

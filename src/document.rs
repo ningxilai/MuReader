@@ -28,7 +28,7 @@ use std::sync::Arc;
 use fontdb::Weight;
 use mupdf::{
     Colorspace, Context, Document, Matrix, Outline, Pixmap, Point, Quad, Rect, TextBlockContent,
-    TextPage, TextPageFlags,
+    TextPage, TextPageFlags, WriteMode,
 };
 
 use crate::book_color;
@@ -314,6 +314,10 @@ pub struct TextLine {
     /// Exclusive character index.
     pub end: usize,
     pub rect: HighlightRect,
+    /// Vertical writing mode. Vertical lines advance down the page and
+    /// successive lines sit to the left, so hit testing and line joining use
+    /// the opposite axis from horizontal text.
+    pub vertical: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -344,23 +348,21 @@ impl TextLayer {
             .iter()
             .filter(|line| line.rect.x1 > line.rect.x0 && line.rect.y1 > line.rect.y0)
             .min_by(|a, b| {
-                let da = rect_distance(a.rect, x, y);
-                let db = rect_distance(b.rect, x, y);
+                let da = rect_distance(a.rect, a.vertical, x, y);
+                let db = rect_distance(b.rect, b.vertical, x, y);
                 da.0.total_cmp(&db.0).then(da.1.total_cmp(&db.1))
             })?;
         let mut best = line.start;
-        let mut best_dx = f32::INFINITY;
+        let mut best_distance = f32::INFINITY;
         for index in line.start..line.end.min(self.chars.len()) {
             let r = self.chars[index].rect;
-            let dx = if x < r.x0 as f32 {
-                r.x0 as f32 - x
-            } else if x > r.x1 as f32 {
-                x - r.x1 as f32
+            let distance = if line.vertical {
+                axis_gap(r.y0 as f32, r.y1 as f32, y)
             } else {
-                0.0
+                axis_gap(r.x0 as f32, r.x1 as f32, x)
             };
-            if dx < best_dx {
-                best_dx = dx;
+            if distance < best_distance {
+                best_distance = distance;
                 best = index;
             }
         }
@@ -402,14 +404,32 @@ impl TextLayer {
         else {
             return "\n";
         };
-        let previous_height = previous_line.rect.y1.saturating_sub(previous_line.rect.y0) as f32;
-        let advance = next_line.rect.y0 as f32 - previous_line.rect.y0 as f32;
-        if advance <= 0.0 || advance > previous_height * PARAGRAPH_GAP_FACTOR {
-            "\n"
-        } else if soft_wrap_needs_space(previous.ch, next.ch) {
-            " "
+        if previous_line.vertical {
+            // Vertical lines are columns. MuPDF often reports one glyph per
+            // line in vertical mode, so characters inside one column join
+            // directly; a Latin wrap space would be wrong between glyphs of
+            // the same word.
+            if !columns_overlap(previous_line.rect, next_line.rect) {
+                return "\n";
+            }
+            let height = previous_line.rect.y1.saturating_sub(previous_line.rect.y0) as f32;
+            let advance = next_line.rect.y0 as f32 - previous_line.rect.y0 as f32;
+            if advance <= 0.0 || advance > height * PARAGRAPH_GAP_FACTOR {
+                "\n"
+            } else {
+                ""
+            }
         } else {
-            ""
+            let previous_height =
+                previous_line.rect.y1.saturating_sub(previous_line.rect.y0) as f32;
+            let advance = next_line.rect.y0 as f32 - previous_line.rect.y0 as f32;
+            if advance <= 0.0 || advance > previous_height * PARAGRAPH_GAP_FACTOR {
+                "\n"
+            } else if soft_wrap_needs_space(previous.ch, next.ch) {
+                " "
+            } else {
+                ""
+            }
         }
     }
 }
@@ -443,25 +463,34 @@ fn is_wide_script(ch: char) -> bool {
     )
 }
 
-/// Vertical distance first, then horizontal. This keeps a click on a line's
-/// baseline from jumping to a different column on a nearby line, while still
-/// distinguishing two columns that share the same y coordinate.
-fn rect_distance(rect: HighlightRect, x: f32, y: f32) -> (f32, f32) {
-    let dx = if x < rect.x0 as f32 {
-        rect.x0 as f32 - x
-    } else if x > rect.x1 as f32 {
-        x - rect.x1 as f32
+/// Distance from `value` to the nearest point of `[lo, hi]`.
+fn axis_gap(lo: f32, hi: f32, value: f32) -> f32 {
+    if value < lo {
+        lo - value
+    } else if value > hi {
+        value - hi
     } else {
         0.0
-    };
-    let dy = if y < rect.y0 as f32 {
-        rect.y0 as f32 - y
-    } else if y > rect.y1 as f32 {
-        y - rect.y1 as f32
+    }
+}
+
+/// Whether two line boxes share a column. Used to join the one-glyph lines
+/// MuPDF emits for vertical text and to split columns when copying.
+fn columns_overlap(a: HighlightRect, b: HighlightRect) -> bool {
+    a.x0 < b.x1 && b.x0 < a.x1
+}
+
+/// Near-axis distance first, then the other axis. Horizontal text prefers the
+/// nearest baseline row and then the nearest column; vertical text is the
+/// mirror image, so a click in a column's whitespace stays in that column.
+fn rect_distance(rect: HighlightRect, vertical: bool, x: f32, y: f32) -> (f32, f32) {
+    let dx = axis_gap(rect.x0 as f32, rect.x1 as f32, x);
+    let dy = axis_gap(rect.y0 as f32, rect.y1 as f32, y);
+    if vertical {
+        (dx, dy)
     } else {
-        0.0
-    };
-    (dy, dx)
+        (dy, dx)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -839,19 +868,11 @@ impl RenderEngine {
                 order.push(page_no);
             }
         }
-        for page_no in order {
-            let Ok(page) = self.doc.load_page(page_no as i32) else {
-                continue;
-            };
-            if page
-                .search(anchor, 8)
+        order.into_iter().find(|&page_no| {
+            self.search_page(page_no, anchor)
                 .map(|quads| !quads.is_empty())
                 .unwrap_or(false)
-            {
-                return Some(page_no);
-            }
-        }
-        None
+        })
     }
 
     pub fn set_viewport(&mut self, width: u32, height: u32) {
@@ -1606,12 +1627,7 @@ impl RenderEngine {
     pub fn render(&mut self) -> Result<RenderedPage, String> {
         let query = self.search_query.clone();
         let quads = match query {
-            Some(query) => self
-                .doc
-                .load_page(self.page as i32)
-                .and_then(|page| page.search(&query, 64))
-                .map(|quads| quads.to_vec())
-                .unwrap_or_default(),
+            Some(query) => self.search_page(self.page, &query).unwrap_or_default(),
             None => Vec::new(),
         };
         self.render_with_quads(&quads)
@@ -1696,9 +1712,15 @@ impl RenderEngine {
             .doc
             .load_page(page_no as i32)
             .map_err(|e| format!("load page {}: {e}", page_no + 1))?;
-        page.search(needle, 64)
-            .map(|quads| quads.to_vec())
-            .map_err(|e| format!("search page {}: {e}", page_no + 1))
+        let quads = page
+            .search(needle, 64)
+            .map_err(|e| format!("search page {}: {e}", page_no + 1))?;
+        if !quads.is_empty() {
+            return Ok(quads.to_vec());
+        }
+        // MuPDF's own search cannot match multi-character runs in vertical
+        // text, so fall back to a column-aware pass over the same page.
+        search_vertical_page(&page, needle).map_err(|e| format!("search page {}: {e}", page_no + 1))
     }
 
     /// Reading column width used by continuous scroll, excluding the side
@@ -2407,6 +2429,7 @@ fn compose_pages(pages: &[&PageRender], gap: u32, background: u32) -> PageRender
                     x1: line.rect.x1 + x,
                     ..line.rect
                 },
+                vertical: line.vertical,
             });
         }
         x += page.bitmap.width + gap;
@@ -2449,6 +2472,7 @@ impl PageRender {
                 start: line.start + char_offset,
                 end: line.end + char_offset,
                 rect: highlight(&line.rect),
+                vertical: line.vertical,
             });
         }
         let mut links = Vec::with_capacity(self.links.len());
@@ -2616,11 +2640,198 @@ fn text_layer_from_page(page: &TextPage, ctm: &Matrix, width: u32, height: u32) 
                     start,
                     end: layer.chars.len(),
                     rect,
+                    vertical: line.wmode == WriteMode::Vertical,
                 });
             }
         }
     }
+    // Some producers place every glyph individually instead of using a
+    // vertical font. MuPDF then reports each glyph as its own horizontal
+    // line. Recognise the resulting columns so hit testing and copying still
+    // follow the text direction.
+    if !layer.lines.iter().any(|line| line.vertical) && looks_vertical(&layer) {
+        for line in &mut layer.lines {
+            if line.end == line.start + 1 {
+                line.vertical = true;
+            }
+        }
+    }
     layer
+}
+
+/// Heuristic for vertical text whose glyphs were placed one by one: most
+/// neighbouring characters must share a column and advance downwards.
+fn looks_vertical(layer: &TextLayer) -> bool {
+    if layer.chars.len() < 2 {
+        return false;
+    }
+    let mut column_pairs = 0;
+    for pair in layer.chars.windows(2) {
+        let previous = rect_bounds(pair[0].rect);
+        let next = rect_bounds(pair[1].rect);
+        if continues_column(previous, next) {
+            column_pairs += 1;
+        }
+    }
+    column_pairs * 2 >= layer.chars.len().saturating_sub(1)
+}
+
+/// MuPDF cannot search vertical text itself: its structured-text device emits
+/// one glyph per line in vertical mode, and search joins lines with a space,
+/// so a multi-character query never matches. This fallback groups glyphs into
+/// columns (or rows, for Latin embedded in a vertical page) and searches
+/// inside each run, returning the same page-space quads `Page::search` would.
+fn search_vertical_page(page: &mupdf::Page, needle: &str) -> Result<Vec<Quad>, mupdf::Error> {
+    let needle: Vec<char> = needle.chars().collect();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text_page = page.to_text_page(TextPageFlags::PRESERVE_WHITESPACE)?;
+    let mut glyphs = Vec::new();
+    let mut vertical_font = false;
+    for block in text_page.structured().blocks {
+        let TextBlockContent::Text { lines } = block.content else {
+            continue;
+        };
+        for line in lines {
+            vertical_font |= line.wmode == WriteMode::Vertical;
+            for ch in line.chars {
+                glyphs.push((ch.ch, ch.quad));
+            }
+        }
+    }
+    if glyphs.len() < needle.len() {
+        return Ok(Vec::new());
+    }
+    if !vertical_font && !glyphs_form_columns(&glyphs) {
+        return Ok(Vec::new());
+    }
+
+    // Split the page into runs of characters that read continuously: a
+    // column for vertical text or a row for horizontal text embedded in it.
+    // MuPDF reports vertical text column by column in reading order, so a
+    // glyph that continues neither starts a new run.
+    let mut runs: Vec<Vec<(char, Quad)>> = Vec::new();
+    let mut run: Vec<(char, Quad)> = Vec::new();
+    for (ch, quad) in glyphs {
+        if let Some((_, previous)) = run.last() {
+            let previous = quad_bounds(previous);
+            let next = quad_bounds(&quad);
+            if !continues_column(previous, next) && !continues_row(previous, next) {
+                runs.push(std::mem::take(&mut run));
+            }
+        }
+        run.push((ch, quad));
+    }
+    if !run.is_empty() {
+        runs.push(run);
+    }
+
+    const MAX_QUADS: usize = 64;
+    let mut hits = Vec::new();
+    for run in &runs {
+        let chars: Vec<char> = run.iter().map(|(ch, _)| *ch).collect();
+        let mut start = 0;
+        while start + needle.len() <= chars.len() {
+            let matched = chars[start..start + needle.len()]
+                .iter()
+                .zip(&needle)
+                .all(|(a, b)| chars_match(*a, *b));
+            if matched {
+                let mut bounds = quad_bounds(&run[start].1);
+                for (_, quad) in &run[start + 1..start + needle.len()] {
+                    bounds = union_bounds(bounds, quad_bounds(quad));
+                }
+                hits.push(quad_from_bounds(bounds));
+                if hits.len() == MAX_QUADS {
+                    return Ok(hits);
+                }
+                start += needle.len();
+            } else {
+                start += 1;
+            }
+        }
+    }
+    Ok(hits)
+}
+
+fn glyphs_form_columns(glyphs: &[(char, Quad)]) -> bool {
+    if glyphs.len() < 2 {
+        return false;
+    }
+    let mut column_pairs = 0;
+    for pair in glyphs.windows(2) {
+        if continues_column(quad_bounds(&pair[0].1), quad_bounds(&pair[1].1)) {
+            column_pairs += 1;
+        }
+    }
+    column_pairs * 2 >= glyphs.len() - 1
+}
+
+/// Column test shared by the per-glyph vertical heuristic and the search
+/// fallback. Two boxes are in one column when they overlap horizontally (or
+/// start at nearly the same x) and the second sits a plausible glyph step
+/// below the first.
+fn continues_column(previous: (f32, f32, f32, f32), next: (f32, f32, f32, f32)) -> bool {
+    let width = (previous.2 - previous.0).max(1.0);
+    let height = (previous.3 - previous.1).max(1.0);
+    let same_column =
+        (previous.0 < next.2 && next.0 < previous.2) || (previous.0 - next.0).abs() < width * 0.5;
+    let advance = next.1 - previous.1;
+    same_column && advance > 0.0 && advance <= height * 1.5
+}
+
+/// Horizontal counterpart, for Latin lines embedded in a vertical page.
+fn continues_row(previous: (f32, f32, f32, f32), next: (f32, f32, f32, f32)) -> bool {
+    let width = (previous.2 - previous.0).max(1.0);
+    let height = (previous.3 - previous.1).max(1.0);
+    let same_row =
+        (previous.1 < next.3 && next.1 < previous.3) || (previous.1 - next.1).abs() < height * 0.5;
+    let advance = next.0 - previous.0;
+    same_row && advance > 0.0 && advance <= width * 1.5
+}
+
+fn rect_bounds(rect: HighlightRect) -> (f32, f32, f32, f32) {
+    (
+        rect.x0 as f32,
+        rect.y0 as f32,
+        rect.x1 as f32,
+        rect.y1 as f32,
+    )
+}
+
+fn chars_match(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+fn quad_bounds(quad: &Quad) -> (f32, f32, f32, f32) {
+    let points = [quad.ul, quad.ur, quad.ll, quad.lr];
+    let mut bounds = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for point in points {
+        bounds.0 = bounds.0.min(point.x);
+        bounds.1 = bounds.1.min(point.y);
+        bounds.2 = bounds.2.max(point.x);
+        bounds.3 = bounds.3.max(point.y);
+    }
+    bounds
+}
+
+fn union_bounds(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
+fn quad_from_bounds(bounds: (f32, f32, f32, f32)) -> Quad {
+    Quad::new(
+        Point::new(bounds.0, bounds.1),
+        Point::new(bounds.2, bounds.1),
+        Point::new(bounds.0, bounds.3),
+        Point::new(bounds.2, bounds.3),
+    )
 }
 
 fn link_rect(bounds: &Rect, ctm: &Matrix, width: u32, height: u32) -> Option<HighlightRect> {
@@ -3006,6 +3217,7 @@ mod tests {
                         x1: 25,
                         y1: 30,
                     },
+                    vertical: false,
                 },
                 TextLine {
                     start: 2,
@@ -3016,6 +3228,7 @@ mod tests {
                         x1: 20,
                         y1: 60,
                     },
+                    vertical: false,
                 },
             ],
         }
@@ -3055,6 +3268,7 @@ mod tests {
                         x1: 20,
                         y1: 30,
                     },
+                    vertical: false,
                 },
                 TextLine {
                     start: 1,
@@ -3065,6 +3279,7 @@ mod tests {
                         x1: 20,
                         y1: 30 + advance,
                     },
+                    vertical: false,
                 },
             ],
         }
@@ -3128,6 +3343,7 @@ mod tests {
                         x1: 20,
                         y1: 30,
                     },
+                    vertical: false,
                 },
                 TextLine {
                     start: 1,
@@ -3138,12 +3354,235 @@ mod tests {
                         x1: 120,
                         y1: 30,
                     },
+                    vertical: false,
                 },
             ],
         };
         assert_eq!(layer.position_at(115.0, 20.0), Some(1));
         assert_eq!(layer.position_at(15.0, 20.0), Some(0));
         assert_eq!(layer.position_at(60.0, 20.0), Some(0));
+    }
+
+    /// Two columns of one glyph per line, the shape MuPDF reports for
+    /// vertical text.
+    fn vertical_layer() -> TextLayer {
+        let glyphs = [
+            ('あ', 110, 10),
+            ('い', 110, 30),
+            ('う', 110, 50),
+            ('か', 80, 10),
+            ('き', 80, 30),
+        ];
+        let mut layer = TextLayer::default();
+        for (index, (ch, x, y)) in glyphs.iter().enumerate() {
+            let rect = HighlightRect {
+                x0: *x,
+                y0: *y,
+                x1: x + 18,
+                y1: y + 18,
+            };
+            layer.chars.push(TextChar {
+                ch: *ch,
+                rect,
+                line: index,
+            });
+            layer.lines.push(TextLine {
+                start: index,
+                end: index + 1,
+                rect,
+                vertical: true,
+            });
+        }
+        layer
+    }
+
+    #[test]
+    fn copied_vertical_text_joins_columns_and_splits_lines() {
+        let layer = vertical_layer();
+        assert_eq!(layer.text_for_range(0, 2), "あいう");
+        assert_eq!(layer.text_for_range(2, 3), "う\nか");
+        assert_eq!(layer.text_for_range(3, 4), "かき");
+    }
+
+    #[test]
+    fn vertical_hit_testing_prefers_the_column_over_a_neighbouring_line() {
+        let layer = vertical_layer();
+        // Below the short left column: the nearest glyph by height belongs to
+        // the long right column, but the click is inside the left column.
+        assert_eq!(layer.position_at(85.0, 60.0), Some(4));
+        // Between the columns: the closer column wins.
+        assert_eq!(layer.position_at(100.0, 40.0), Some(4));
+        assert_eq!(layer.position_at(112.0, 55.0), Some(2));
+    }
+
+    #[test]
+    fn vertical_detection_ignores_horizontal_single_glyph_lines() {
+        let horizontal = TextLayer {
+            chars: vec![
+                TextChar {
+                    ch: 'A',
+                    rect: HighlightRect {
+                        x0: 10,
+                        y0: 10,
+                        x1: 28,
+                        y1: 28,
+                    },
+                    line: 0,
+                },
+                TextChar {
+                    ch: 'B',
+                    rect: HighlightRect {
+                        x0: 30,
+                        y0: 10,
+                        x1: 48,
+                        y1: 28,
+                    },
+                    line: 1,
+                },
+            ],
+            lines: vec![
+                TextLine {
+                    start: 0,
+                    end: 1,
+                    rect: HighlightRect {
+                        x0: 10,
+                        y0: 10,
+                        x1: 28,
+                        y1: 28,
+                    },
+                    vertical: false,
+                },
+                TextLine {
+                    start: 1,
+                    end: 2,
+                    rect: HighlightRect {
+                        x0: 30,
+                        y0: 10,
+                        x1: 48,
+                        y1: 28,
+                    },
+                    vertical: false,
+                },
+            ],
+        };
+        assert!(!looks_vertical(&horizontal));
+        assert!(looks_vertical(&vertical_layer()));
+    }
+
+    fn utf16_hex(text: &str) -> String {
+        let mut out = String::new();
+        for unit in text.encode_utf16() {
+            out.push_str(&format!("{unit:04X}"));
+        }
+        out
+    }
+
+    /// Write a fixed-layout PDF with vertical columns. With `per_glyph` the
+    /// producer positions every glyph itself and uses a horizontal font, which
+    /// is what TeX vertical typesetting exports; MuPDF then reports one
+    /// horizontal line per glyph instead of a vertical writing mode.
+    fn write_vertical_fixture(path: &Path, per_glyph: bool) {
+        use mupdf::pdf::{InsertFontOptions, PdfDocument};
+        use mupdf::{CjkFontOrdering, SimpleFontEncoding, Size, WriteMode};
+
+        let mut doc = PdfDocument::new();
+        let mut page = doc.new_page(Size::A4).unwrap();
+        let (font, _, _) = page
+            .insert_font(
+                &mut doc,
+                &InsertFontOptions {
+                    name: "Japan",
+                    fontfile: None,
+                    simple: false,
+                    encoding: SimpleFontEncoding::Latin,
+                    ordering: Some(CjkFontOrdering::AdobeJapan),
+                    wmode: if per_glyph {
+                        WriteMode::Horizontal
+                    } else {
+                        WriteMode::Vertical
+                    },
+                    serif: true,
+                },
+            )
+            .unwrap();
+        let columns = [
+            "選択試験のため、この列には固有の語句を置く。",
+            "検索試験のため、縦書き検索語を含めておく。",
+        ];
+        let mut content = String::new();
+        for (index, text) in columns.iter().enumerate() {
+            let x = 540.0 - index as f32 * 26.0;
+            if per_glyph {
+                for (row, ch) in text.chars().enumerate() {
+                    let y = 800.0 - row as f32 * 18.0;
+                    content.push_str(&format!(
+                        "BT\n/{font} 18 Tf\n1 0 0 1 {x:.1} {y:.1} Tm\n<{}> Tj\nET\n",
+                        utf16_hex(&ch.to_string())
+                    ));
+                }
+            } else {
+                content.push_str(&format!(
+                    "BT\n/{font} 18 Tf\n1 0 0 1 {x:.1} 800 Tm\n<{}> Tj\nET\n",
+                    utf16_hex(text)
+                ));
+            }
+        }
+        page.insert_contents(&mut doc, content.as_bytes(), true)
+            .unwrap();
+        doc.save(path.to_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn vertical_text_is_searchable_and_copies_in_column_order() {
+        let _guard = doc_test_guard();
+        for per_glyph in [false, true] {
+            let dir = test_dir(if per_glyph {
+                "vertical-glyphs"
+            } else {
+                "vertical-font"
+            });
+            let path = dir.join("vertical.pdf");
+            write_vertical_fixture(&path, per_glyph);
+
+            let catalog = Arc::new(crate::fonts::FontCatalog::new(None).unwrap());
+            let mut engine = RenderEngine::open(&path, catalog, None, false).unwrap();
+            engine.set_viewport(1100, 900);
+
+            let page = engine
+                .search("選択試験", SearchScope::Page, &AtomicBool::new(false))
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!("vertical phrase should be found (per_glyph={per_glyph})")
+                });
+            assert!(!page.highlights.is_empty());
+            assert!(page.text.lines.iter().any(|line| line.vertical));
+
+            let chars: Vec<char> = page.text.chars.iter().map(|ch| ch.ch).collect();
+            let start = chars
+                .windows(4)
+                .position(|window| window == ['選', '択', '試', '験'])
+                .expect("phrase in the text layer");
+            assert_eq!(page.text.text_for_range(start, start + 3), "選択試験");
+
+            let boundary = page
+                .text
+                .chars
+                .windows(2)
+                .position(|pair| pair[1].rect.y0 <= pair[0].rect.y0)
+                .expect("second column")
+                + 1;
+            assert_eq!(page.text.text_for_range(boundary - 1, boundary), "。\n検");
+
+            assert!(engine
+                .search("縦書き検索語", SearchScope::Page, &AtomicBool::new(false))
+                .unwrap()
+                .is_some());
+            assert!(engine
+                .search("存在しない語句", SearchScope::Page, &AtomicBool::new(false))
+                .unwrap()
+                .is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
