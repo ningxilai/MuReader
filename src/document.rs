@@ -320,6 +320,15 @@ pub struct TextLine {
     pub vertical: bool,
 }
 
+/// Direction in which vertical columns advance. Japanese and Chinese
+/// traditional vertical text runs right to left; Mongolian runs left to
+/// right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerticalDirection {
+    RightToLeft,
+    LeftToRight,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TextLayer {
     pub chars: Vec<TextChar>,
@@ -533,6 +542,9 @@ pub struct RenderedPage {
     pub highlights: Vec<HighlightRect>,
     pub links: Vec<RenderedLink>,
     pub text: TextLayer,
+    /// The strip reads right to left, so the current spread is laid out with
+    /// the first page on the right and the next spread lies to its left.
+    pub right_to_left: bool,
     /// One canvas color sampled across the whole book. It stays constant for
     /// every page so the UI palette never flips mid-book.
     pub book_background: u32,
@@ -579,11 +591,17 @@ struct PageRender {
     highlights: Vec<HighlightRect>,
     links: Vec<RenderedLink>,
     text: TextLayer,
+    /// Direction detected from vertical text on this page, if any.
+    vertical_direction: Option<VerticalDirection>,
 }
 
 pub struct RenderEngine {
     doc: Document,
     page: usize,
+    /// Document-level reading direction, fixed by the first page whose text
+    /// reveals it. Kept across page turns so a cover without vertical text
+    /// does not flip the spread back to left-to-right.
+    reading_direction: Option<VerticalDirection>,
     page_count: Option<usize>,
     /// Pixels per PDF point. 1.0 == 72 dpi.
     scale: f32,
@@ -724,6 +742,7 @@ impl RenderEngine {
         let mut engine = Self {
             doc,
             page: 0,
+            reading_direction: None,
             page_count,
             scale: 1.0,
             fit: Fit::Page,
@@ -2014,11 +2033,13 @@ impl RenderEngine {
             })
             .unwrap_or_default();
 
+        let vertical_direction = vertical_direction(&text);
         Ok(PageRender {
             bitmap,
             highlights,
             links,
             text,
+            vertical_direction,
         })
     }
 
@@ -2259,6 +2280,17 @@ impl RenderEngine {
             .iter()
             .position(|&page| page == self.page + 1)
             .unwrap_or(0);
+        // Prefer the current page, then any lookahead page, then the direction
+        // already established for the document. A cover without text must not
+        // reset a right-to-left book between turns.
+        let direction = rendered
+            .get(focus_index)
+            .and_then(|page| page.vertical_direction)
+            .or_else(|| rendered.iter().find_map(|page| page.vertical_direction));
+        if self.reading_direction.is_none() {
+            self.reading_direction = direction;
+        }
+        let right_to_left = matches!(self.reading_direction, Some(VerticalDirection::RightToLeft));
         let (bitmap, page_offsets, page_heights, gap) = if self.scroll {
             // Continuous scroll packs the reflowable story tightly; paged
             // spreads and fixed-layout documents keep a small strip gap.
@@ -2281,7 +2313,7 @@ impl RenderEngine {
                 0
             };
             (
-                compose_pages(&rendered, gap, self.background),
+                compose_pages(&rendered, gap, self.background, right_to_left),
                 vec![0; page_widths.len()],
                 rendered.iter().map(|page| page.bitmap.height).collect(),
                 gap,
@@ -2319,6 +2351,7 @@ impl RenderEngine {
             highlights: bitmap.highlights,
             links: bitmap.links,
             text: bitmap.text,
+            right_to_left,
             book_background: self.book_background,
             layout: if self.scroll {
                 Layout::Scroll
@@ -2375,7 +2408,12 @@ impl RenderEngine {
     }
 }
 
-fn compose_pages(pages: &[&PageRender], gap: u32, background: u32) -> PageRender {
+fn compose_pages(
+    pages: &[&PageRender],
+    gap: u32,
+    background: u32,
+    right_to_left: bool,
+) -> PageRender {
     let width = pages
         .iter()
         .map(|page| page.bitmap.width)
@@ -2388,11 +2426,30 @@ fn compose_pages(pages: &[&PageRender], gap: u32, background: u32) -> PageRender
         .unwrap_or(0);
     let mut pixels = vec![background; width as usize * height as usize];
 
+    // Page order stays the reading order in the text layer; only the visual
+    // placement flips. A right-to-left book therefore keeps page 1 first for
+    // copying while drawing it on the right of its spread.
+    let mut offsets = Vec::with_capacity(pages.len());
+    if right_to_left {
+        let mut x = width;
+        for page in pages {
+            x = x.saturating_sub(page.bitmap.width);
+            offsets.push(x);
+            x = x.saturating_sub(gap);
+        }
+    } else {
+        let mut x = 0;
+        for page in pages {
+            offsets.push(x);
+            x = x.saturating_add(page.bitmap.width).saturating_add(gap);
+        }
+    }
+
     let mut highlights = Vec::new();
     let mut links = Vec::new();
     let mut text = TextLayer::default();
-    let mut x = 0;
-    for page in pages {
+    for (index, page) in pages.iter().enumerate() {
+        let x = offsets[index];
         blit_bitmap(&mut pixels, width, &page.bitmap, x, 0);
         for rect in &page.highlights {
             highlights.push(HighlightRect {
@@ -2432,7 +2489,6 @@ fn compose_pages(pages: &[&PageRender], gap: u32, background: u32) -> PageRender
                 vertical: line.vertical,
             });
         }
-        x += page.bitmap.width + gap;
     }
     PageRender {
         bitmap: PageBitmap {
@@ -2443,6 +2499,7 @@ fn compose_pages(pages: &[&PageRender], gap: u32, background: u32) -> PageRender
         highlights,
         links,
         text,
+        vertical_direction: None,
     }
 }
 struct VerticalStrip {
@@ -2553,6 +2610,7 @@ fn compose_pages_vertical(pages: &[&PageRender], gaps: &[u32], background: u32) 
             highlights,
             links,
             text,
+            vertical_direction: None,
         },
         offsets,
         heights,
@@ -2674,6 +2732,38 @@ fn looks_vertical(layer: &TextLayer) -> bool {
         }
     }
     column_pairs * 2 >= layer.chars.len().saturating_sub(1)
+}
+
+/// Infer whether vertical columns advance left or right. MuPDF emits lines in
+/// reading order, so comparing the x of successive columns gives the document's
+/// direction. A single column carries no information.
+fn vertical_direction(layer: &TextLayer) -> Option<VerticalDirection> {
+    let mut previous: Option<&TextLine> = None;
+    let mut leftward = 0;
+    let mut rightward = 0;
+    for line in layer
+        .lines
+        .iter()
+        .filter(|line| line.vertical && line.rect.x1 > line.rect.x0)
+    {
+        let Some(previous_line) = previous else {
+            previous = Some(line);
+            continue;
+        };
+        if !columns_overlap(previous_line.rect, line.rect) {
+            match (line.rect.x0 as i64).cmp(&(previous_line.rect.x0 as i64)) {
+                std::cmp::Ordering::Less => leftward += 1,
+                std::cmp::Ordering::Greater => rightward += 1,
+                std::cmp::Ordering::Equal => {}
+            }
+        }
+        previous = Some(line);
+    }
+    match (leftward, rightward) {
+        (0, 0) => None,
+        (left, right) if left >= right => Some(VerticalDirection::RightToLeft),
+        _ => Some(VerticalDirection::LeftToRight),
+    }
 }
 
 /// MuPDF cannot search vertical text itself: its structured-text device emits
@@ -3469,6 +3559,93 @@ mod tests {
         assert!(looks_vertical(&vertical_layer()));
     }
 
+    #[test]
+    fn vertical_direction_follows_the_column_order() {
+        let right_to_left = vertical_layer();
+        assert_eq!(
+            vertical_direction(&right_to_left),
+            Some(VerticalDirection::RightToLeft)
+        );
+
+        let left_to_right = TextLayer {
+            chars: right_to_left.chars.clone(),
+            lines: right_to_left
+                .lines
+                .iter()
+                .map(|line| TextLine {
+                    rect: HighlightRect {
+                        x0: 220 - line.rect.x1,
+                        x1: 220 - line.rect.x0,
+                        ..line.rect
+                    },
+                    ..*line
+                })
+                .collect(),
+        };
+        assert_eq!(
+            vertical_direction(&left_to_right),
+            Some(VerticalDirection::LeftToRight)
+        );
+
+        let single_column = TextLayer {
+            chars: right_to_left.chars[..3].to_vec(),
+            lines: right_to_left.lines[..3].to_vec(),
+        };
+        assert_eq!(vertical_direction(&single_column), None);
+    }
+
+    fn single_char_page(width: u32, ch: char) -> PageRender {
+        let rect = HighlightRect {
+            x0: 0,
+            y0: 0,
+            x1: 10,
+            y1: 10,
+        };
+        PageRender {
+            bitmap: PageBitmap {
+                width,
+                height: 10,
+                pixels: vec![0; width as usize * 10],
+            },
+            highlights: Vec::new(),
+            links: Vec::new(),
+            text: TextLayer {
+                chars: vec![TextChar { ch, rect, line: 0 }],
+                lines: vec![TextLine {
+                    start: 0,
+                    end: 1,
+                    rect,
+                    vertical: false,
+                }],
+            },
+            vertical_direction: None,
+        }
+    }
+
+    #[test]
+    fn right_to_left_composition_mirrors_pages_but_keeps_reading_order() {
+        let first = single_char_page(20, '一');
+        let second = single_char_page(30, '二');
+        let pages = [&first, &second];
+
+        let ltr = compose_pages(&pages, 4, 0, false);
+        assert_eq!(
+            ltr.text.chars.iter().map(|ch| ch.ch).collect::<Vec<_>>(),
+            ['一', '二']
+        );
+        assert_eq!(ltr.text.chars[0].rect.x0, 0);
+        assert_eq!(ltr.text.chars[1].rect.x0, 24);
+
+        // The strip is 54 wide: page 1 sits at 34, page 2 at 0.
+        let rtl = compose_pages(&pages, 4, 0, true);
+        assert_eq!(
+            rtl.text.chars.iter().map(|ch| ch.ch).collect::<Vec<_>>(),
+            ['一', '二']
+        );
+        assert_eq!(rtl.text.chars[0].rect.x0, 34);
+        assert_eq!(rtl.text.chars[1].rect.x0, 0);
+    }
+
     fn utf16_hex(text: &str) -> String {
         let mut out = String::new();
         for unit in text.encode_utf16() {
@@ -3481,7 +3658,9 @@ mod tests {
     /// producer positions every glyph itself and uses a horizontal font, which
     /// is what TeX vertical typesetting exports; MuPDF then reports one
     /// horizontal line per glyph instead of a vertical writing mode.
-    fn write_vertical_fixture(path: &Path, per_glyph: bool) {
+    /// `left_to_right` reverses the column order for scripts that write
+    /// vertical text left to right.
+    fn write_vertical_fixture(path: &Path, per_glyph: bool, left_to_right: bool) {
         use mupdf::pdf::{InsertFontOptions, PdfDocument};
         use mupdf::{CjkFontOrdering, SimpleFontEncoding, Size, WriteMode};
 
@@ -3511,7 +3690,11 @@ mod tests {
         ];
         let mut content = String::new();
         for (index, text) in columns.iter().enumerate() {
-            let x = 540.0 - index as f32 * 26.0;
+            let x = if left_to_right {
+                300.0 + index as f32 * 26.0
+            } else {
+                540.0 - index as f32 * 26.0
+            };
             if per_glyph {
                 for (row, ch) in text.chars().enumerate() {
                     let y = 800.0 - row as f32 * 18.0;
@@ -3535,14 +3718,17 @@ mod tests {
     #[test]
     fn vertical_text_is_searchable_and_copies_in_column_order() {
         let _guard = doc_test_guard();
-        for per_glyph in [false, true] {
-            let dir = test_dir(if per_glyph {
-                "vertical-glyphs"
-            } else {
-                "vertical-font"
+        for (per_glyph, left_to_right) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let dir = test_dir(match (per_glyph, left_to_right) {
+                (false, false) => "vertical-font",
+                (true, false) => "vertical-glyphs",
+                (false, true) => "vertical-font-ltr",
+                (true, true) => "vertical-glyphs-ltr",
             });
             let path = dir.join("vertical.pdf");
-            write_vertical_fixture(&path, per_glyph);
+            write_vertical_fixture(&path, per_glyph, left_to_right);
 
             let catalog = Arc::new(crate::fonts::FontCatalog::new(None).unwrap());
             let mut engine = RenderEngine::open(&path, catalog, None, false).unwrap();
@@ -3552,10 +3738,16 @@ mod tests {
                 .search("選択試験", SearchScope::Page, &AtomicBool::new(false))
                 .unwrap()
                 .unwrap_or_else(|| {
-                    panic!("vertical phrase should be found (per_glyph={per_glyph})")
+                    panic!(
+                        "vertical phrase should be found (per_glyph={per_glyph}, ltr={left_to_right})"
+                    )
                 });
             assert!(!page.highlights.is_empty());
             assert!(page.text.lines.iter().any(|line| line.vertical));
+            assert_eq!(
+                page.right_to_left, !left_to_right,
+                "direction (per_glyph={per_glyph}, ltr={left_to_right})"
+            );
 
             let chars: Vec<char> = page.text.chars.iter().map(|ch| ch.ch).collect();
             let start = chars

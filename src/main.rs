@@ -611,6 +611,9 @@ struct App {
     page: usize,
     pages: Vec<usize>,
     page_widths: Vec<u32>,
+    /// The spread reads right to left: the first page sits on the right and
+    /// the next spread lies to its left.
+    right_to_left: bool,
     spread_gap: u32,
     spread_offset: f32,
     window_index: usize,
@@ -767,6 +770,7 @@ impl App {
             page: 1,
             pages: Vec::new(),
             page_widths: Vec::new(),
+            right_to_left: false,
             spread_gap: 0,
             spread_offset: 0.0,
             window_index: 0,
@@ -942,11 +946,31 @@ impl App {
             .min(2)
     }
 
+    /// Visual slot at the left edge of the visible spread. Left-to-right
+    /// spreads start at the current page; right-to-left spreads put it on the
+    /// right, with the next page beside it on the left.
+    fn visible_left_slot(&self) -> usize {
+        self.visible_left_slot_for(self.window_index)
+    }
+
+    fn visible_left_slot_for(&self, index: usize) -> usize {
+        spread_left_slot(self.page_widths.len(), index, self.right_to_left)
+    }
+
     fn spread_pages_width(&self) -> u32 {
-        let Some(&first) = self.page_widths.get(self.window_index) else {
+        let len = self.page_widths.len();
+        let slot = self.visible_left_slot();
+        let Some(&first) = page_index_for_slot(len, slot, self.right_to_left)
+            .and_then(|index| self.page_widths.get(index))
+        else {
             return 0;
         };
-        match self.page_widths.get(self.window_index + 1) {
+        if self.visible_page_count() < 2 {
+            return first;
+        }
+        match page_index_for_slot(len, slot + 1, self.right_to_left)
+            .and_then(|index| self.page_widths.get(index))
+        {
             Some(&second) => first.saturating_add(second),
             None => first,
         }
@@ -961,22 +985,29 @@ impl App {
         }
     }
 
-    /// Width of the spread that starts at `index`, including the gutter when a
-    /// second page is present.
-    fn width_for_index(&self, index: usize) -> u32 {
-        spread_width_for_index(&self.page_widths, self.spread_gap, index)
+    /// Width of the spread that starts at visual slot `index`, including the
+    /// gutter when a second page is visible.
+    fn width_for_index(&self, index: usize, visible: usize) -> u32 {
+        spread_width_for_index(
+            &self.page_widths,
+            self.spread_gap,
+            index,
+            self.right_to_left,
+            visible,
+        )
     }
 
     fn offset_for_index(&self, index: usize) -> f32 {
-        let mut offset = 0;
-        for slot in 0..index.min(self.page_widths.len()) {
-            offset += self.page_widths[slot] + self.spread_gap;
-        }
-        offset as f32
+        spread_offset_for(
+            &self.page_widths,
+            self.spread_gap,
+            index,
+            self.right_to_left,
+        )
     }
 
     fn normal_offset(&self) -> f32 {
-        self.offset_for_index(self.window_index)
+        self.offset_for_index(self.visible_left_slot())
     }
 
     fn max_scroll_x(&self) -> f32 {
@@ -3330,6 +3361,7 @@ impl App {
         self.page = page.page;
         self.pages = page.pages;
         self.page_widths = page.page_widths;
+        self.right_to_left = page.right_to_left;
         self.spread_gap = page.gap;
         self.layout = page.layout;
         self.page_offsets = page.page_offsets;
@@ -3505,8 +3537,10 @@ impl App {
             TurnDirection::Prev => self.window_index - step,
         };
         let from = self.spread_offset;
-        let to = self.offset_for_index(target_index);
-        let to_width = self.width_for_index(target_index);
+        let target_slot = self.visible_left_slot_for(target_index);
+        let target_visible = self.page_widths.len().saturating_sub(target_index).min(2);
+        let to = self.offset_for_index(target_slot);
+        let to_width = self.width_for_index(target_slot, target_visible);
         self.animation = Some(SpreadAnimation {
             timeline: Timeline::new(self.page_turn_duration),
             from,
@@ -4997,16 +5031,69 @@ fn window_index_for(pages: &[usize], page: usize) -> usize {
         .unwrap_or(0)
 }
 
-/// Width of the spread starting at `index`: one page, or two pages plus the
-/// gutter when the strip has another page.
-fn spread_width_for_index(page_widths: &[u32], gap: u32, index: usize) -> u32 {
-    let Some(&first) = page_widths.get(index) else {
+/// Page-order index drawn at visual slot `slot`. Right-to-left spreads put the
+/// first page on the right, so slots run backwards through the strip.
+fn page_index_for_slot(len: usize, slot: usize, right_to_left: bool) -> Option<usize> {
+    if slot >= len {
+        None
+    } else if right_to_left {
+        Some(len - 1 - slot)
+    } else {
+        Some(slot)
+    }
+}
+
+/// Visual slot at the left edge of the spread whose first page is at
+/// page-order `index`. A right-to-left spread draws that page on the right and
+/// its successor on the left.
+fn spread_left_slot(len: usize, index: usize, right_to_left: bool) -> usize {
+    if !right_to_left || len == 0 {
+        return index.min(len.saturating_sub(1));
+    }
+    let visible = len.saturating_sub(index).min(2);
+    len.saturating_sub(index + visible)
+}
+
+/// Width of the spread starting at visual slot `index`: one page, or two pages
+/// plus the gutter when `visible` says a second page is on screen.
+fn spread_width_for_index(
+    page_widths: &[u32],
+    gap: u32,
+    index: usize,
+    right_to_left: bool,
+    visible: usize,
+) -> u32 {
+    let len = page_widths.len();
+    let Some(&first) =
+        page_index_for_slot(len, index, right_to_left).and_then(|slot| page_widths.get(slot))
+    else {
         return 0;
     };
-    match page_widths.get(index + 1) {
+    if visible < 2 {
+        return first;
+    }
+    match page_index_for_slot(len, index + 1, right_to_left).and_then(|slot| page_widths.get(slot))
+    {
         Some(&second) => first.saturating_add(second).saturating_add(gap),
         None => first,
     }
+}
+
+/// Left edge of visual slot `index` in the spread strip.
+fn spread_offset_for(page_widths: &[u32], gap: u32, index: usize, right_to_left: bool) -> f32 {
+    let len = page_widths.len();
+    let mut offset = 0u64;
+    if right_to_left {
+        // Slots before `index` are the last `index` pages in reading order.
+        for width in page_widths.iter().skip(len.saturating_sub(index)) {
+            offset += *width as u64 + gap as u64;
+        }
+    } else {
+        for width in page_widths.iter().take(index.min(len)) {
+            offset += *width as u64 + gap as u64;
+        }
+    }
+    offset as f32
 }
 
 /// Decide whether the rendered scroll window should slide to keep lookahead in
@@ -6371,10 +6458,41 @@ mod tests {
     #[test]
     fn spread_width_adds_the_gutter_only_with_a_second_page() {
         let widths = [100, 120, 80];
-        assert_eq!(spread_width_for_index(&widths, 4, 0), 224);
-        assert_eq!(spread_width_for_index(&widths, 4, 1), 204);
-        assert_eq!(spread_width_for_index(&widths, 4, 2), 80);
-        assert_eq!(spread_width_for_index(&widths, 4, 3), 0);
+        assert_eq!(spread_width_for_index(&widths, 4, 0, false, 2), 224);
+        assert_eq!(spread_width_for_index(&widths, 4, 1, false, 2), 204);
+        assert_eq!(spread_width_for_index(&widths, 4, 2, false, 1), 80);
+        assert_eq!(spread_width_for_index(&widths, 4, 3, false, 0), 0);
+    }
+
+    #[test]
+    fn right_to_left_spreads_mirror_slots_and_offsets() {
+        let widths = [100, 120, 80];
+        // Visual slots are pages 3, 2, 1.
+        assert_eq!(page_index_for_slot(3, 0, true), Some(2));
+        assert_eq!(page_index_for_slot(3, 1, true), Some(1));
+        assert_eq!(page_index_for_slot(3, 2, true), Some(0));
+        assert_eq!(page_index_for_slot(3, 3, true), None);
+        // The visible spread starts at its left page, not at the current page.
+        assert_eq!(spread_left_slot(3, 0, true), 1);
+        assert_eq!(spread_left_slot(3, 1, true), 0);
+        assert_eq!(spread_left_slot(3, 2, true), 0);
+        assert_eq!(spread_left_slot(6, 0, true), 4);
+        assert_eq!(spread_left_slot(6, 2, true), 2);
+        assert_eq!(spread_left_slot(6, 4, true), 0);
+        assert_eq!(spread_left_slot(6, 5, true), 0);
+        assert_eq!(spread_left_slot(6, 2, false), 2);
+        // Slot 0 is page 3 (80), slot 1 is page 2 (120 + 4 gutter).
+        assert_eq!(spread_width_for_index(&widths, 4, 0, true, 2), 204);
+        assert_eq!(spread_width_for_index(&widths, 4, 1, true, 2), 224);
+        assert_eq!(spread_width_for_index(&widths, 4, 2, true, 1), 100);
+        assert_eq!(spread_width_for_index(&widths, 4, 3, true, 0), 0);
+        // Offsets grow from the left edge of the reversed strip.
+        assert_eq!(spread_offset_for(&widths, 4, 0, true), 0.0);
+        assert_eq!(spread_offset_for(&widths, 4, 1, true), 84.0);
+        assert_eq!(spread_offset_for(&widths, 4, 2, true), 208.0);
+        // The left-to-right layout keeps the original order.
+        assert_eq!(spread_offset_for(&widths, 4, 1, false), 104.0);
+        assert_eq!(spread_offset_for(&widths, 4, 2, false), 228.0);
     }
 
     #[test]

@@ -83,7 +83,10 @@ be misleading.
 Fixed-layout vertical text (縦書き) renders as the publisher laid it out.
 Selection and copying follow the columns, and search matches multi-character
 queries even though MuPDF's text extractor reports one glyph per line in
-vertical mode. Reflowable formats remain horizontal: MuPDF's HTML engine has no
+vertical mode. The reader also detects whether columns advance right to left
+(Japanese, traditional Chinese) or left to right (Mongolian): a right-to-left
+book places the first page of each spread on the right and puts the next spread
+to its left. Reflowable formats remain horizontal: MuPDF's HTML engine has no
 `writing-mode` support, so a vertical EPUB or HTML source is laid out
 horizontally rather than as vertical text.
 
@@ -369,6 +372,12 @@ and `M-h`, `Forward` to `M-Right` and `M-l`.
   fail; a column-aware fallback now groups those glyphs for page and book
   search, including PDFs whose producer positions each glyph without a vertical
   font. Rendering was already correct because pages are rasterized.
+- Vertical reading direction is detected from the column order. Japanese and
+  traditional Chinese books read right to left, so their spreads put the first
+  page on the right and page turns move to the spread on the left; Mongolian
+  style left-to-right vertical text keeps the usual order. The direction is
+  fixed by the first page whose text reveals it, so a cover without vertical
+  text does not flip the book back on the next turn.
 - Each outline section now keeps its own reading record. A position is stored
   for the section under the reading page and for its ancestors, so following an
   outline entry resumes where that section was last read instead of at its
