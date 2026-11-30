@@ -48,8 +48,24 @@ struct EpubFaces {
 
 impl FontCatalog {
     pub fn new(family: Option<&str>) -> Result<Self, String> {
+        Self::build(family, true)
+    }
+
+    /// A catalog that contains only the bundled fallbacks.
+    ///
+    /// Scanning the system font directories costs most of the startup time on
+    /// a desktop with many fonts. This catalog is cheap enough to build before
+    /// the first frame, so the loading card can appear immediately while the
+    /// full catalog is discovered on a background thread.
+    pub fn bundled() -> Result<Self, String> {
+        Self::build(None, false)
+    }
+
+    fn build(family: Option<&str>, system_fonts: bool) -> Result<Self, String> {
         let mut db = Database::new();
-        db.load_system_fonts();
+        if system_fonts {
+            db.load_system_fonts();
+        }
 
         let bundled_sans = load_bundled(
             &mut db,

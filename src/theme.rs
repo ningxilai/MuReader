@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 
 use crate::css::StyleSheet;
+use crate::palette;
 
 /// The built-in dark window color, also used when a CSS theme only overrides
 /// individual tokens.
@@ -28,6 +29,45 @@ pub const DEFAULT_ACCENT: u32 = 0x00d7_a45e;
 /// The relative-luminance crossover where dark text becomes more readable
 /// than light text (the WCAG black/white contrast crossover).
 const DARK_TEXT_THRESHOLD: f32 = 0.179;
+/// Canonical hues for the search (warm) and selection (cool) washes.
+const SEARCH_HUE: f32 = 55.0;
+const SELECTION_HUE: f32 = 250.0;
+/// How far the canonical pair rotates toward the theme accent. The pair keeps
+/// its warm/cool separation; only the whole pair leans toward the palette.
+const HIGHLIGHT_HUE_PULL: f32 = 0.25;
+/// Saturation and lightness of a derived highlight. The alpha used when
+/// drawing still comes from the theme.
+const HIGHLIGHT_SATURATION: f32 = 70.0;
+const HIGHLIGHT_LIGHTNESS_DARK: f32 = 62.0;
+const HIGHLIGHT_LIGHTNESS_LIGHT: f32 = 45.0;
+
+/// Recompute a highlight color from the theme accent.
+///
+/// A neutral accent (a black-and-white document) has no hue to borrow, so the
+/// canonical hue is used unchanged. A tinted accent rotates the canonical
+/// search/selection pair a little along the shorter arc, which keeps the warm
+/// search and cool selection distinct while making both follow the
+/// CSS-derived palette.
+fn derived_highlight(accent: u32, canonical_hue: f32, dark: bool) -> u32 {
+    let (accent_hue, saturation, _) = palette::rgb_to_hsl(accent);
+    let hue = if saturation >= 8.0 {
+        // Signed shortest distance from the canonical search hue to the
+        // accent, so a blue accent does not drag the pair the long way round.
+        let delta = (accent_hue - SEARCH_HUE + 540.0).rem_euclid(360.0) - 180.0;
+        canonical_hue + delta * HIGHLIGHT_HUE_PULL
+    } else {
+        canonical_hue
+    };
+    palette::hsl_to_rgb(
+        hue,
+        HIGHLIGHT_SATURATION,
+        if dark {
+            HIGHLIGHT_LIGHTNESS_DARK
+        } else {
+            HIGHLIGHT_LIGHTNESS_LIGHT
+        },
+    )
+}
 
 /// Colors baked into the worker-side outline bitmap. The veil and rail depend
 /// on the current page background, so the UI computes those and passes them
@@ -208,12 +248,12 @@ impl Theme {
             if let Some(border) = overrides.border {
                 theme.apply_border(border);
             }
-            if let Some(search) = overrides.search {
-                theme.search_highlight = search;
-            }
-            if let Some(selection) = overrides.selection {
-                theme.selection_highlight = selection;
-            }
+            theme.search_highlight = overrides
+                .search
+                .unwrap_or_else(|| derived_highlight(theme.accent, SEARCH_HUE, theme.dark));
+            theme.selection_highlight = overrides
+                .selection
+                .unwrap_or_else(|| derived_highlight(theme.accent, SELECTION_HUE, theme.dark));
             if let Some(selected_text) = overrides.selected_text {
                 theme.text_selected = selected_text;
                 theme.outline.selected_text = selected_text;
@@ -290,9 +330,13 @@ impl Theme {
             key_text_selected: accent_text,
             footer_text: blend(text, surface, 0.36),
             footer_echo: accent_text,
-            search_highlight: overrides.search.unwrap_or(0x00ff_e61e),
+            search_highlight: overrides
+                .search
+                .unwrap_or_else(|| derived_highlight(accent, SEARCH_HUE, dark)),
             search_alpha: 0.45,
-            selection_highlight: overrides.selection.unwrap_or(0x0050_78d2),
+            selection_highlight: overrides
+                .selection
+                .unwrap_or_else(|| derived_highlight(accent, SELECTION_HUE, dark)),
             selection_alpha: 0.38,
             outline: OutlineStyle {
                 panel: surface,
@@ -1002,6 +1046,33 @@ mod tests {
             contrast_ratio(theme.text, theme.outline.panel) >= 4.4,
             "mid-tone backgrounds should still derive readable text"
         );
+    }
+
+    #[test]
+    fn css_derived_theme_recomputes_highlights() {
+        // A derived light theme must not keep the built-in amber and blue.
+        let light = Theme::from_document(0x00ff_ffff);
+        assert_ne!(light.search_highlight, 0x00ff_e61e);
+        assert_ne!(light.selection_highlight, 0x0050_78d2);
+
+        // A tinted CSS theme follows its own accent hue.
+        let dark = Theme::from_css(Some("body { background: #101820; color: #e8d8c8; }"));
+        assert_ne!(dark.search_highlight, 0x00ff_e61e);
+        assert_ne!(dark.selection_highlight, 0x0050_78d2);
+
+        // An accent-only override on the built-in dark palette also rotates
+        // them instead of leaving the built-in pair behind.
+        let accent = Theme::from_css(Some(":root { --mureader-accent: #66aaff; }"));
+        assert_ne!(accent.search_highlight, 0x00ff_e61e);
+        assert_ne!(accent.selection_highlight, 0x0050_78d2);
+
+        // Explicit tokens still win.
+        let explicit = Theme::from_css(Some(
+            "body { background: #101820; } :root { \
+             --mureader-search: #123456; --mureader-selection: #654321; }",
+        ));
+        assert_eq!(explicit.search_highlight, 0x0012_3456);
+        assert_eq!(explicit.selection_highlight, 0x0065_4321);
     }
 
     #[test]

@@ -302,7 +302,8 @@ command panel, prompts, loading card, borders, and search/selection highlights.
 The effective `background`/`background-color` and `color` on `body`, `html`, or
 `:root` set the base surface and text, and panel shades, muted labels, chips,
 and separators are derived from them. Optional `--mureader-*` custom
-properties override individual parts:
+properties override individual parts. Without the search and selection
+tokens, both washes are derived from the accent hue and the light/dark base:
 
 ```css
 :root {
@@ -364,6 +365,19 @@ and `M-h`, `Forward` to `M-Right` and `M-l`.
 
 ### Unreleased
 
+- The outline and command panel now wrap at both ends. Arrow and Page keys
+  continue from the last row to the first (and the reverse), and the mouse
+  wheel wraps the outline and command-panel scroll the same way. The outline's
+  preview delay measures the shorter way round, so a wrap previews as quickly
+  as a single-row move instead of waiting for a whole-list jump.
+- Search and selection highlights are recomputed from the CSS-derived theme
+  accent instead of keeping the built-in amber and blue. A tinted book or
+  sidecar palette now tints both washes, while explicit
+  `--mureader-search`/`--mureader-selection` tokens still win.
+- Startup shows the window and loading card immediately with the bundled
+  fonts while system font discovery runs on a background thread. The document
+  opens with the full catalog once the scan finishes, instead of blocking the
+  first frame for a second or more.
 - Fixed-layout vertical text (縦書き) now works for selection, copying, and
   search. Text lines carry their writing direction, so hit testing follows the
   column instead of the nearest row, and copied text joins glyphs inside a

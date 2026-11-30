@@ -159,6 +159,8 @@ const LOADING_TEXTURE: u64 = 5;
 pub enum UserEvent {
     Worker(WorkerEvent),
     Clipboard(ClipboardNotice),
+    /// The full system font catalog finished scanning on the loading thread.
+    Fonts(Result<Arc<FontCatalog>, String>),
 }
 
 enum Prompt {
@@ -377,6 +379,23 @@ fn menu_pending_columns(viewport_w: u32, count: usize) -> usize {
 
 fn menu_row_count(count: usize, columns: usize) -> usize {
     count.div_ceil(columns.max(1)).max(1)
+}
+
+/// Step a list index by `delta`, wrapping around both ends.
+fn wrap_index(index: usize, delta: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (index as isize + delta).rem_euclid(len as isize) as usize
+}
+
+/// Step a row offset by `delta` inside `[0, max]`, wrapping at both ends.
+fn wrap_scroll(offset: usize, delta: isize, max: usize) -> usize {
+    if max == 0 {
+        0
+    } else {
+        (offset as isize + delta).rem_euclid(max as isize + 1) as usize
+    }
 }
 
 /// How many command rows fit in the panel without hiding it under the window
@@ -660,6 +679,9 @@ struct App {
     modifiers: ModifiersState,
     prompt: Prompt,
     command_menu: Option<CommandMenu>,
+    /// Fractional wheel rows accumulated for the command-panel grid, so a
+    /// high-resolution touchpad can still step whole rows.
+    menu_wheel: f32,
     prompt_bitmap: Option<PanelBitmap>,
     loading_bitmap: Option<PanelBitmap>,
     menu_text: Option<TextEngine>,
@@ -669,6 +691,11 @@ struct App {
     /// rendered page background instead of pinning a palette.
     follow_document_theme: bool,
     fonts: Arc<FontCatalog>,
+    /// Set once the background font scan has produced the catalog the
+    /// document should open with.
+    fonts_ready: bool,
+    /// Guards the single `Command::Open` sent after the fonts are ready.
+    open_started: bool,
     keymap: Keymap,
     menu_keys: MenuKeymap,
     menu_entries: Vec<CommandEntry>,
@@ -800,6 +827,7 @@ impl App {
             modifiers: ModifiersState::empty(),
             prompt: Prompt::None,
             command_menu: None,
+            menu_wheel: 0.0,
             prompt_bitmap: None,
             loading_bitmap: None,
             menu_text: None,
@@ -807,6 +835,8 @@ impl App {
             theme,
             follow_document_theme,
             fonts,
+            fonts_ready: false,
+            open_started: false,
             keymap,
             menu_keys,
             menu_entries,
@@ -872,6 +902,52 @@ impl App {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
+    }
+
+    /// Adopt the full font catalog once the background scan finishes, then
+    /// open the document. The loading card is rebuilt so it uses the same
+    /// faces as the rest of the UI.
+    fn handle_fonts(&mut self, fonts: Result<Arc<FontCatalog>, String>) {
+        if self.fonts_ready {
+            return;
+        }
+        match fonts {
+            Ok(fonts) => {
+                mupdf::set_font_loader(EpubFontLoader::new(fonts.clone()));
+                self.fonts = fonts;
+            }
+            Err(error) => {
+                eprintln!("{TITLE}: font scan failed, using bundled fonts: {error}");
+            }
+        }
+        self.fonts_ready = true;
+        self.menu_text = None;
+        self.loading_bitmap = None;
+        self.open_document();
+        self.request_redraw();
+    }
+
+    /// Send the one `Command::Open` for this window. Called when the window
+    /// exists and the full font catalog is available.
+    fn open_document(&mut self) {
+        if self.open_started || !self.fonts_ready {
+            return;
+        }
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        worker.send(Command::Open {
+            path: self.path.clone(),
+            fonts: self.fonts.clone(),
+            css: self.css.clone(),
+            document_css: self.document_css,
+            pretty: self.pretty_text,
+            page: self.resume_page,
+            background: self.theme.window,
+            layout: self.layout_intent,
+            spread_turn: self.spread_turn,
+        });
+        self.open_started = true;
     }
 
     fn min_scroll_y(&self) -> f32 {
@@ -1637,24 +1713,33 @@ impl App {
             return;
         }
         let index = index.min(self.outline.len() - 1);
-        let previous = self.outline_selected;
-        self.outline_selected = index;
-        self.follow_outline_selection(previous, index);
-        let rows = index.abs_diff(previous).min(64) as u32;
-        self.preview_outline_selection(rows);
-        self.update_title();
-        self.request_redraw();
+        let rows = index.abs_diff(self.outline_selected).min(64) as u32;
+        self.apply_outline_selection(index, rows);
     }
 
     fn move_outline(&mut self, delta: isize) {
-        if self.outline.is_empty() {
+        let len = self.outline.len();
+        if len == 0 {
             return;
         }
-        let last = self.outline.len() - 1;
-        let next = (self.outline_selected as isize + delta).clamp(0, last as isize) as usize;
+        let next = wrap_index(self.outline_selected, delta, len);
         if next != self.outline_selected {
-            self.select_outline(next);
+            // Wrap at both ends: measure the shorter way round so stepping
+            // past the last row to the first (or the reverse) previews as
+            // quickly as a single-row move instead of a whole-list jump.
+            let diff = next.abs_diff(self.outline_selected);
+            let rows = diff.min(len - diff).min(64) as u32;
+            self.apply_outline_selection(next, rows);
         }
+    }
+
+    fn apply_outline_selection(&mut self, index: usize, rows: u32) {
+        let previous = self.outline_selected;
+        self.outline_selected = index;
+        self.follow_outline_selection(previous, index);
+        self.preview_outline_selection(rows);
+        self.update_title();
+        self.request_redraw();
     }
 
     /// Resolve the page for an outline entry: the origin page for the entry
@@ -2423,6 +2508,7 @@ impl App {
             bitmap: None,
             revision: 0,
         });
+        self.menu_wheel = 0.0;
         self.keymap.reset();
         self.update_title();
         self.request_redraw();
@@ -2430,6 +2516,7 @@ impl App {
 
     fn close_command_menu(&mut self) {
         self.command_menu = None;
+        self.menu_wheel = 0.0;
         self.menu_keys.reset();
         // The outline is the mode underneath the command panel. Re-assert its
         // selection frame so closing which-key always returns focus there.
@@ -2442,11 +2529,14 @@ impl App {
     }
 
     fn move_menu_selection(&mut self, delta: isize) {
+        let count = self.menu_entries.len();
         let Some(menu) = self.command_menu.as_ref() else {
             return;
         };
-        let last = self.menu_entries.len().saturating_sub(1) as isize;
-        let selected = (menu.selected as isize + delta).clamp(0, last) as usize;
+        if count == 0 {
+            return;
+        }
+        let selected = wrap_index(menu.selected, delta, count);
         self.select_menu_index(selected);
     }
 
@@ -2466,8 +2556,20 @@ impl App {
             return;
         };
         let total_rows = menu_row_count(candidates, menu.columns.max(1));
-        let max_scroll = total_rows.saturating_sub(menu.rows.max(1)) as isize;
-        menu.scroll = (menu.scroll as isize + delta).clamp(0, max_scroll) as usize;
+        let max_scroll = total_rows.saturating_sub(menu.rows.max(1));
+        menu.scroll = wrap_scroll(menu.scroll, delta, max_scroll);
+        menu.dirty = true;
+        self.request_redraw();
+    }
+
+    fn set_menu_scroll(&mut self, scroll: usize) {
+        let candidates = self.menu_keys.candidates().len();
+        let Some(menu) = self.command_menu.as_mut() else {
+            return;
+        };
+        let total_rows = menu_row_count(candidates, menu.columns.max(1));
+        let max_scroll = total_rows.saturating_sub(menu.rows.max(1));
+        menu.scroll = scroll.min(max_scroll);
         menu.dirty = true;
         self.request_redraw();
     }
@@ -2614,14 +2716,14 @@ impl App {
             }
             Key::Named(NamedKey::Home) => {
                 if pending {
-                    self.scroll_menu_candidates(-isize::MAX / 2);
+                    self.set_menu_scroll(0);
                 } else {
                     self.select_menu_index(0);
                 }
             }
             Key::Named(NamedKey::End) => {
                 if pending {
-                    self.scroll_menu_candidates(isize::MAX / 2);
+                    self.set_menu_scroll(usize::MAX);
                 } else {
                     self.select_menu_index(self.menu_entries.len().saturating_sub(1));
                 }
@@ -3927,7 +4029,7 @@ impl App {
     }
 
     fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
-        if self.command_menu.is_some() || self.resize_preview {
+        if self.resize_preview {
             return;
         }
         let line_step = self.scroll_line_step();
@@ -3935,17 +4037,41 @@ impl App {
             MouseScrollDelta::LineDelta(x, y) => (x * line_step, y * line_step, true),
             MouseScrollDelta::PixelDelta(pos) => (pos.x as f32, pos.y as f32, false),
         };
+        if self.command_menu.is_some() {
+            // The command panel is a row grid, so wheel motion steps whole
+            // rows and wraps with the keyboard. While a key sequence is
+            // pending it scrolls the candidate grid; otherwise it moves the
+            // selection, which keeps the focused row visible. Accumulating
+            // the fractional part keeps high-resolution touchpad deltas
+            // usable.
+            self.menu_wheel += dy / line_step;
+            let steps = self.menu_wheel.trunc() as isize;
+            self.menu_wheel -= steps as f32;
+            if steps != 0 {
+                if self.menu_keys.has_pending() {
+                    self.scroll_menu_candidates(-steps);
+                } else {
+                    self.move_menu_selection(-steps);
+                }
+            }
+            return;
+        }
         if self.outline_open {
             self.finish_animation();
             self.outline_spring = None;
             let (min, max) = self.outline_scroll_bounds();
-            // The selection may have parked the list inside its elastic
-            // margin. Keep that position instead of snapping the first wheel
-            // tick back to the flush edge; the wheel can only move toward the
-            // normal range.
-            let lo = min.min(self.outline_scroll);
-            let hi = max.max(self.outline_scroll);
-            self.outline_scroll = (self.outline_scroll - dy).clamp(lo, hi);
+            let current = self.outline_scroll;
+            let proposed = current - dy;
+            // Wrap at the flush edges. Only a step that pushes past an edge
+            // in the direction it is already travelling wraps, so a list
+            // parked in the elastic margin can still slide back to normal.
+            self.outline_scroll = if proposed < min && proposed < current {
+                max
+            } else if proposed > max && proposed > current {
+                min
+            } else {
+                proposed
+            };
             self.ensure_outline_window();
             self.request_redraw();
             return;
@@ -4326,8 +4452,10 @@ impl ApplicationHandler<UserEvent> for App {
             let size = window.inner_size();
             (size.width.max(1), size.height.max(1))
         };
-        // Start opening the document before the GPU finishes initializing, so
-        // MuPDF's open/layout work overlaps surface and pipeline setup.
+        // The worker can start before the GPU finishes initializing. Opening
+        // the document waits for the full font catalog, which is scanning on
+        // a background thread, so the window and loading card can appear
+        // immediately.
         let worker = match WorkerHandle::spawn(self.proxy.clone()) {
             Ok(worker) => worker,
             Err(e) => {
@@ -4339,17 +4467,6 @@ impl ApplicationHandler<UserEvent> for App {
         let content_w = viewport_w;
         worker.send(Command::Viewport(content_w, viewport_h));
         self.last_viewport_sent = Some((content_w, viewport_h));
-        worker.send(Command::Open {
-            path: self.path.clone(),
-            fonts: self.fonts.clone(),
-            css: self.css.clone(),
-            document_css: self.document_css,
-            pretty: self.pretty_text,
-            page: self.resume_page,
-            background: self.theme.window,
-            layout: self.layout_intent,
-            spread_turn: self.spread_turn,
-        });
         self.worker = Some(worker);
 
         let gpu = match GpuRenderer::new(window.clone(), viewport_w, viewport_h) {
@@ -4374,11 +4491,15 @@ impl ApplicationHandler<UserEvent> for App {
             self.activation.activate(window);
         }
         self.request_redraw();
+        if self.fonts_ready {
+            self.open_document();
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Worker(event) => self.handle_worker_event(event_loop, event),
+            UserEvent::Fonts(fonts) => self.handle_fonts(fonts),
             UserEvent::Clipboard(notice) => match notice {
                 ClipboardNotice::Copied(chars) => {
                     self.status = Some(format!("copied {chars} character(s)"));
@@ -5326,12 +5447,21 @@ fn run(path: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
         }
     };
     let styles = configured_styles(sidecar.as_deref());
-    let fonts = Arc::new(FontCatalog::new(styles.font_family.as_deref())?);
+    let family = styles.font_family.clone();
+    // Only the bundled faces are loaded before the first frame; scanning the
+    // system font directories happens in the background while the loading
+    // card is already on screen.
+    let fonts = Arc::new(FontCatalog::bundled()?);
     mupdf::set_font_loader(EpubFontLoader::new(fonts.clone()));
     let keymap = Keymap::new(&config.keys);
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
+    let font_proxy = proxy.clone();
+    std::thread::spawn(move || {
+        let result = FontCatalog::new(family.as_deref()).map(Arc::new);
+        let _ = font_proxy.send_event(UserEvent::Fonts(result));
+    });
     let mut app = App::new(
         path,
         proxy,
@@ -5715,6 +5845,25 @@ mod tests {
         assert!(small >= 1 && small < count);
         assert_eq!(menu_visible_rows(0, count), 1);
         assert_eq!(menu_visible_rows(900, 3), 3);
+    }
+
+    #[test]
+    fn list_navigation_wraps_at_both_ends() {
+        assert_eq!(wrap_index(4, 1, 5), 0);
+        assert_eq!(wrap_index(0, -1, 5), 4);
+        assert_eq!(wrap_index(0, 10, 5), 0);
+        assert_eq!(wrap_index(4, -10, 5), 4);
+        assert_eq!(wrap_index(0, 1, 1), 0);
+        assert_eq!(wrap_index(3, 1, 0), 0);
+    }
+
+    #[test]
+    fn scroll_offsets_wrap_at_both_ends() {
+        assert_eq!(wrap_scroll(3, 1, 3), 0);
+        assert_eq!(wrap_scroll(0, -1, 3), 3);
+        assert_eq!(wrap_scroll(2, 2, 3), 0);
+        assert_eq!(wrap_scroll(1, 0, 3), 1);
+        assert_eq!(wrap_scroll(5, 1, 0), 0);
     }
 
     #[test]

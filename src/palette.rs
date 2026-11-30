@@ -183,7 +183,7 @@ fn palette_hues(base_hue: f32, options: &Options) -> Vec<f32> {
         .collect()
 }
 
-fn rgb_to_hsl(color: u32) -> (f32, f32, f32) {
+pub(crate) fn rgb_to_hsl(color: u32) -> (f32, f32, f32) {
     let r = ((color >> 16) & 0xff) as f32 / 255.0;
     let g = ((color >> 8) & 0xff) as f32 / 255.0;
     let b = (color & 0xff) as f32 / 255.0;
