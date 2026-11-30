@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use ab_glyph::{Font as _, FontRef, GlyphId};
-use fontdb::{Database, Family, Query, Source, Stretch, Style, Weight, ID};
+use fontdb::{Database, FaceInfo, Family, Language, Query, Source, Stretch, Style, Weight, ID};
 use harfbuzz_rs::Face;
 use mupdf::{CjkFontOrdering, Font as MuPdfFont, FontHints, FontLoader};
 
@@ -460,16 +460,45 @@ fn load_bundled(db: &mut Database, font: Option<impl BundledFont>) -> Vec<ID> {
     };
     let data: &'static [u8] = font.data();
     let source = Source::Binary(Arc::new(data));
-    db.load_font_source(source).into_iter().collect()
+    let ids: Vec<ID> = db.load_font_source(source.clone()).into_iter().collect();
+    if !ids.is_empty() {
+        return ids;
+    }
+
+    // The Droid CJK fallback predates the PostScript name entry that fontdb
+    // requires, so fontdb silently drops it. Register the face with synthetic
+    // metadata instead of losing the only bundled face with CJK coverage.
+    let family = font.name().to_string();
+    vec![db.push_face_info(FaceInfo {
+        id: ID::dummy(),
+        source,
+        index: u32::try_from(font.index()).unwrap_or(0),
+        post_script_name: family.replace(' ', "-"),
+        families: vec![(family, Language::English_UnitedStates)],
+        style: Style::Normal,
+        weight: Weight::NORMAL,
+        stretch: Stretch::Normal,
+        monospaced: false,
+    })]
 }
 
 trait BundledFont {
     fn data(&self) -> &'static [u8];
+    fn name(&self) -> &'static str;
+    fn index(&self) -> i32;
 }
 
 impl BundledFont for mupdf_fonts_noto::Font {
     fn data(&self) -> &'static [u8] {
         self.data
+    }
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn index(&self) -> i32 {
+        self.index
     }
 }
 
@@ -477,11 +506,33 @@ impl BundledFont for mupdf_fonts_droid::Font {
     fn data(&self) -> &'static [u8] {
         self.data
     }
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn index(&self) -> i32 {
+        self.index
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::should_override_epub_font;
+    use super::{should_override_epub_font, FontCatalog};
+
+    #[test]
+    fn bundled_catalog_covers_cjk_ui_text() {
+        // The bundled Droid face has no PostScript name, which fontdb rejects.
+        // It still has to reach the UI chain so the loading card can draw a
+        // CJK file name before system fonts are scanned.
+        let catalog = FontCatalog::bundled().unwrap();
+        for chain in [catalog.ui_regular_chain(), catalog.ui_bold_chain()] {
+            for ch in "鼠疫.epub…".chars() {
+                let covered = chain.iter().any(|id| catalog.face_has_char(*id, ch));
+                assert!(covered, "bundled catalog has no face for {ch:?}");
+            }
+        }
+    }
 
     #[test]
     fn epub_body_font_does_not_replace_fallback_special_fonts() {

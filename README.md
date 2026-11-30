@@ -378,6 +378,10 @@ and `M-h`, `Forward` to `M-Right` and `M-l`.
   fonts while system font discovery runs on a background thread. The document
   opens with the full catalog once the scan finishes, instead of blocking the
   first frame for a second or more.
+- The bundled Droid CJK fallback now reaches the Rust font database even
+  though it lacks the PostScript name that fontdb requires. The loading card
+  can draw CJK file names before the system font scan finishes instead of
+  showing tofu blocks.
 - Fixed-layout vertical text (縦書き) now works for selection, copying, and
   search. Text lines carry their writing direction, so hit testing follows the
   column instead of the nearest row, and copied text joins glyphs inside a
