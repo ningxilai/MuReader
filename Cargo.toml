@@ -16,7 +16,7 @@ fontdb = "0.24"
 harfbuzz_rs = "2"
 hypher = "0.1"
 libc = "0.2"
-mupdf = { git = "https://github.com/ningxilai/mupdf-rs", rev = "501076c4015a98068db57c45591ee3a068e8818c", default-features = false, features = [
+mupdf = { git = "https://github.com/ningxilai/mupdf-rs", rev = "1b6cd63a4bd3b28e1d73a4e81bbb9f3ceacedff8", default-features = false, features = [
     "epub",
     "cbz",
     "xps",
@@ -34,6 +34,7 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 toml = "0.8"
+ttf-parser = "0.25"
 unicode-bidi = "0.3"
 unicode-bidi-mirroring = "0.4"
 unicode-linebreak = "0.1"

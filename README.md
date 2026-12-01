@@ -17,7 +17,7 @@ cargo install --git https://github.com/ningxilai/MuReader.git
 ```
 
 MuPDF is built from `ningxilai/mupdf-rs` at a pinned revision
-(`501076c4015a98068db57c45591ee3a068e8818c`), which carries the reflow layout
+(`1b6cd63a4bd3b28e1d73a4e81bbb9f3ceacedff8`), which carries the reflow layout
 fixes used by MuReader. Pinning the revision and committing `Cargo.lock` keeps
 builds reproducible. This keeps the MuPDF C changes in the fork instead of
 vendoring the whole C source tree in this repository. Cargo fetches the fork
