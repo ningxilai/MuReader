@@ -342,9 +342,14 @@ mod tests {
 
     #[test]
     fn spring_is_frame_rate_independent() {
+        let start = Instant::now();
         let mut slow = Spring::new(0.0, 100.0, 18.0);
         let mut fast = Spring::new(0.0, 100.0, 18.0);
-        let start = Instant::now();
+        // Both springs must begin at the same instant; otherwise a scheduling
+        // pause before the first frame is measured as part of the step, and a
+        // long pause can hit the per-frame clamp differently.
+        slow.last = start;
+        fast.last = start;
         let mut slow_position = 0.0;
         for step in 1..=6 {
             slow_position = slow.advance(start + Duration::from_millis(16 * step));

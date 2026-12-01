@@ -14,6 +14,7 @@ use ab_glyph::{Font as _, FontRef, GlyphId};
 use fontdb::{Database, FaceInfo, Family, Language, Query, Source, Stretch, Style, Weight, ID};
 use harfbuzz_rs::Face;
 use mupdf::{CjkFontOrdering, Font as MuPdfFont, FontHints, FontLoader};
+use ttf_parser::{name::name_id, RawFace, Tag};
 
 const FALLBACK_FAMILIES: &[&str] = &[
     "Noto Sans CJK SC",
@@ -449,43 +450,172 @@ fn is_font_path(spec: &str) -> bool {
 }
 
 fn load_font_path(db: &mut Database, spec: &str) -> Option<ID> {
-    let data = std::fs::read(spec).ok()?;
-    let source = Source::Binary(Arc::new(data));
-    db.load_font_source(source).first().copied()
+    let data = Arc::new(std::fs::read(spec).ok()?);
+    let source = Source::Binary(data.clone());
+    let fallback_name = Path::new(spec)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("MuReader Font");
+    load_font_bytes(db, data.as_slice(), source, fallback_name)
+        .first()
+        .copied()
 }
 
 fn load_bundled(db: &mut Database, font: Option<impl BundledFont>) -> Vec<ID> {
     let Some(font) = font else {
         return Vec::new();
     };
-    let data: &'static [u8] = font.data();
+    let data = font.data();
     let source = Source::Binary(Arc::new(data));
-    let ids: Vec<ID> = db.load_font_source(source.clone()).into_iter().collect();
-    if !ids.is_empty() {
-        return ids;
+    load_font_bytes(db, data, source, font.name())
+}
+
+/// Load every face in `source`, recovering faces fontdb rejects for
+/// incomplete naming metadata.
+///
+/// fontdb rejects a face when its PostScript name is missing, even when every
+/// other naming record is present. Fontconfig, and therefore Emacs, treats
+/// these fields as optional and still indexes the file. Recover any face
+/// fontdb dropped, using the metadata the font actually has and `fallback_name`
+/// only for fields that are absent.
+fn load_font_bytes(db: &mut Database, data: &[u8], source: Source, fallback_name: &str) -> Vec<ID> {
+    let mut ids: Vec<ID> = db.load_font_source(source.clone()).into_iter().collect();
+    let total_faces = ttf_parser::fonts_in_collection(data).unwrap_or(1);
+    let loaded_indices: Vec<u32> = ids
+        .iter()
+        .filter_map(|id| db.face(*id).map(|face| face.index))
+        .collect();
+    for index in 0..total_faces {
+        if loaded_indices.contains(&index) {
+            continue;
+        }
+        if let Some(info) = fallback_face_info(data, index, fallback_name, source.clone()) {
+            ids.push(db.push_face_info(info));
+        }
+    }
+    ids
+}
+
+/// Build a `FaceInfo` for a face fontdb rejected because of missing or
+/// unreadable naming data.
+///
+/// `fallback_name` comes from the embedding crate or the file stem and is used
+/// only when the font has no usable family name of its own.
+fn fallback_face_info(
+    data: &[u8],
+    index: u32,
+    fallback_name: &str,
+    source: Source,
+) -> Option<FaceInfo> {
+    let raw = RawFace::parse(data, index).ok()?;
+    let names = raw
+        .table(Tag::from_bytes(b"name"))
+        .and_then(ttf_parser::name::Table::parse);
+
+    let mut families = Vec::new();
+    let mut post_script_name = None;
+    if let Some(names) = names {
+        for name in names.names {
+            // MacRoman-only names are left to the fallback name below;
+            // Unicode records cover the fonts bundled with MuReader and the
+            // overwhelming majority of system fonts.
+            if !name.is_unicode() {
+                continue;
+            }
+            let Some(value) = name.to_string() else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            match name.name_id {
+                name_id::TYPOGRAPHIC_FAMILY | name_id::FAMILY => {
+                    if !families.iter().any(|family: &String| family == value) {
+                        families.push(value.to_string());
+                    }
+                }
+                name_id::POST_SCRIPT_NAME if post_script_name.is_none() => {
+                    post_script_name = Some(value.to_string());
+                }
+                _ => {}
+            }
+        }
     }
 
-    // The Droid CJK fallback predates the PostScript name entry that fontdb
-    // requires, so fontdb silently drops it. Register the face with synthetic
-    // metadata instead of losing the only bundled face with CJK coverage.
-    let family = font.name().to_string();
-    vec![db.push_face_info(FaceInfo {
+    if families.is_empty() {
+        families.push(fallback_name.to_string());
+    }
+    let post_script_name = post_script_name
+        .unwrap_or_else(|| families[0].split_whitespace().collect::<Vec<_>>().join("-"));
+
+    let (mut style, weight, stretch) = raw
+        .table(Tag::from_bytes(b"OS/2"))
+        .and_then(ttf_parser::os2::Table::parse)
+        .map_or((Style::Normal, Weight::NORMAL, Stretch::Normal), |table| {
+            let style = match table.style() {
+                ttf_parser::Style::Normal => Style::Normal,
+                ttf_parser::Style::Italic => Style::Italic,
+                ttf_parser::Style::Oblique => Style::Oblique,
+            };
+            (
+                style,
+                Weight(table.weight().to_number()),
+                stretch_from(table.width()),
+            )
+        });
+
+    let (monospaced, italic) = post_metrics(&raw);
+    if style == Style::Normal && italic {
+        style = Style::Italic;
+    }
+
+    Some(FaceInfo {
         id: ID::dummy(),
         source,
-        index: u32::try_from(font.index()).unwrap_or(0),
-        post_script_name: family.replace(' ', "-"),
-        families: vec![(family, Language::English_UnitedStates)],
-        style: Style::Normal,
-        weight: Weight::NORMAL,
-        stretch: Stretch::Normal,
-        monospaced: false,
-    })]
+        index,
+        post_script_name,
+        families: families
+            .into_iter()
+            // fontdb matches on the family string alone; the language tag is
+            // not consulted, and ttf-parser's Language is a distinct type.
+            .map(|family| (family, Language::English_UnitedStates))
+            .collect(),
+        style,
+        weight,
+        stretch,
+        monospaced,
+    })
+}
+
+fn stretch_from(width: ttf_parser::Width) -> Stretch {
+    match width {
+        ttf_parser::Width::UltraCondensed => Stretch::UltraCondensed,
+        ttf_parser::Width::ExtraCondensed => Stretch::ExtraCondensed,
+        ttf_parser::Width::Condensed => Stretch::Condensed,
+        ttf_parser::Width::SemiCondensed => Stretch::SemiCondensed,
+        ttf_parser::Width::Normal => Stretch::Normal,
+        ttf_parser::Width::SemiExpanded => Stretch::SemiExpanded,
+        ttf_parser::Width::Expanded => Stretch::Expanded,
+        ttf_parser::Width::ExtraExpanded => Stretch::ExtraExpanded,
+        ttf_parser::Width::UltraExpanded => Stretch::UltraExpanded,
+    }
+}
+
+fn post_metrics(raw: &RawFace<'_>) -> (bool, bool) {
+    let Some(data) = raw.table(Tag::from_bytes(b"post")) else {
+        return (false, false);
+    };
+    let nonzero = |range: std::ops::Range<usize>| {
+        data.get(range)
+            .is_some_and(|bytes| bytes.iter().any(|b| *b != 0))
+    };
+    (nonzero(12..16), nonzero(4..8))
 }
 
 trait BundledFont {
     fn data(&self) -> &'static [u8];
     fn name(&self) -> &'static str;
-    fn index(&self) -> i32;
 }
 
 impl BundledFont for mupdf_fonts_noto::Font {
@@ -495,10 +625,6 @@ impl BundledFont for mupdf_fonts_noto::Font {
 
     fn name(&self) -> &'static str {
         self.name
-    }
-
-    fn index(&self) -> i32 {
-        self.index
     }
 }
 
@@ -510,15 +636,66 @@ impl BundledFont for mupdf_fonts_droid::Font {
     fn name(&self) -> &'static str {
         self.name
     }
-
-    fn index(&self) -> i32 {
-        self.index
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{should_override_epub_font, FontCatalog};
+    use std::sync::Arc;
+
+    use fontdb::{Database, Source, Stretch, Style, Weight};
+
+    use super::{fallback_face_info, should_override_epub_font, FontCatalog};
+
+    #[test]
+    fn fallback_metadata_matches_fontdb_for_normal_font() {
+        // The recovery path must not invent metadata for fonts fontdb already
+        // understands. Compare it against fontdb's own parse of an ordinary
+        // (non-CJK) bundled face.
+        let font = mupdf_fonts_noto::find_by_name("Noto Sans", false, false).unwrap();
+        let source = Source::Binary(Arc::new(font.data));
+        let mut db = Database::new();
+        let id = db
+            .load_font_source(source.clone())
+            .into_iter()
+            .next()
+            .expect("fontdb should load Noto Sans");
+        let expected = db.face(id).unwrap();
+
+        let info = fallback_face_info(font.data, 0, font.name, source).unwrap();
+        assert_eq!(info.post_script_name, expected.post_script_name);
+        assert_eq!(info.style, expected.style);
+        assert_eq!(info.weight, expected.weight);
+        assert_eq!(info.stretch, expected.stretch);
+        assert_eq!(info.monospaced, expected.monospaced);
+        for (family, _) in &expected.families {
+            assert!(
+                info.families
+                    .iter()
+                    .any(|(candidate, _)| candidate == family),
+                "recovered metadata lost family {family:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_metadata_keeps_font_without_postscript_name() {
+        let font =
+            mupdf_fonts_droid::find_by_name("Droid Sans Fallback Full", false, false).unwrap();
+        let source = Source::Binary(Arc::new(font.data));
+        let mut db = Database::new();
+        assert!(db.load_font_source(source.clone()).is_empty());
+
+        let info = fallback_face_info(font.data, 0, font.name, source).unwrap();
+        assert!(info
+            .families
+            .iter()
+            .any(|(family, _)| family.as_str() == font.name));
+        assert!(!info.post_script_name.is_empty());
+        assert_eq!(info.style, Style::Normal);
+        assert_eq!(info.weight, Weight::NORMAL);
+        assert_eq!(info.stretch, Stretch::Normal);
+        assert!(!info.monospaced);
+    }
 
     #[test]
     fn bundled_catalog_covers_cjk_ui_text() {
