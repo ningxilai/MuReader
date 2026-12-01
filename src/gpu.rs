@@ -560,6 +560,10 @@ impl GpuRenderer {
                     }
                 }
                 Command::Solid { dst, color, clip } => {
+                    debug_assert!(
+                        self.textures.contains_key(&SOLID_TEXTURE),
+                        "the renderer uploads the solid texture when it is created"
+                    );
                     if let Some(texture) = self.textures.get(&SOLID_TEXTURE) {
                         let color = self.solid_color(color);
                         self.append_texture(

@@ -215,7 +215,7 @@ impl Device {
         match (self, source) {
             (Self::Ext(device), Source::Ext(source)) => device.set_selection(Some(source)),
             (Self::Wlr(device), Source::Wlr(source)) => device.set_selection(Some(source)),
-            _ => unreachable!("data-control protocol mismatch"),
+            _ => debug_assert!(false, "data-control protocol mismatch"),
         }
     }
 }

@@ -169,10 +169,10 @@ impl Chord {
             rest = tail;
         }
 
-        let mut key = if rest.chars().count() == 1 {
-            KeyCode::Char(rest.chars().next().expect("one character"))
-        } else {
-            KeyCode::Named(named_key(rest)?)
+        let mut chars = rest.chars();
+        let mut key = match (chars.next(), chars.next()) {
+            (Some(ch), None) => KeyCode::Char(ch),
+            _ => KeyCode::Named(named_key(rest)?),
         };
 
         // Shift is part of the character itself for printable keys.
@@ -264,11 +264,16 @@ impl Keymap {
         };
 
         for (action, keys) in DEFAULT_BINDINGS {
-            let keys = parse_sequence(keys).expect("valid built-in key binding");
-            keymap.bindings.push(Binding {
-                keys,
-                action: *action,
-            });
+            match parse_sequence(keys) {
+                Ok(keys) => keymap.bindings.push(Binding {
+                    keys,
+                    action: *action,
+                }),
+                // Built-in bindings are compile-time constants covered by the
+                // keymap tests; a malformed one is a programming error, not a
+                // runtime condition. Skip it rather than panic in release.
+                Err(error) => debug_assert!(false, "invalid built-in binding {keys}: {error}"),
+            }
         }
 
         keymap.apply_overrides(overrides);

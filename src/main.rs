@@ -4529,8 +4529,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(preview) = self.outline_preview.as_mut() {
                     preview.at = now + OUTLINE_PREVIEW_POLL;
                 }
-            } else {
-                let preview = self.outline_preview.take().expect("outline preview is due");
+            } else if let Some(preview) = self.outline_preview.take() {
                 if self.outline_open
                     && self.outline_preview_origin.is_some()
                     && preview.page != self.reading_page()

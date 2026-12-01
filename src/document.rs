@@ -1343,14 +1343,24 @@ impl RenderEngine {
         let previous = self
             .page_flow
             .iter()
-            .filter(|(mapped, flow)| **mapped < page_no && flow.is_some())
-            .map(|(mapped, flow)| (*mapped, flow.unwrap().last_tall))
+            .filter_map(|(mapped, flow)| {
+                if *mapped < page_no {
+                    flow.as_ref().map(|flow| (*mapped, flow.last_tall))
+                } else {
+                    None
+                }
+            })
             .max_by_key(|(mapped, _)| *mapped);
         let next = self
             .page_flow
             .iter()
-            .filter(|(mapped, flow)| **mapped > page_no && flow.is_some())
-            .map(|(mapped, flow)| (*mapped, flow.unwrap().first_tall))
+            .filter_map(|(mapped, flow)| {
+                if *mapped > page_no {
+                    flow.as_ref().map(|flow| (*mapped, flow.first_tall))
+                } else {
+                    None
+                }
+            })
             .min_by_key(|(mapped, _)| *mapped);
         let start = previous.map_or(0, |(_, last)| last + 1);
         let end = next.map_or(tall.elements.len(), |(_, first)| first);
@@ -1559,14 +1569,13 @@ impl RenderEngine {
         let height = row_height * count as u32;
         let mut pixels = vec![style.panel; width as usize * height as usize];
 
-        if self.outline_text.is_none() {
-            self.outline_text = Some(TextEngine::new(self.fonts.clone())?);
-        }
         let outline = &self.outline;
-        let engine = self
-            .outline_text
-            .as_mut()
-            .expect("outline text engine was initialized");
+        // Take the engine out for the duration of the render so the loop can
+        // borrow the pixel buffer mutably; it goes back before returning.
+        let mut engine = match self.outline_text.take() {
+            Some(engine) => engine,
+            None => TextEngine::new(self.fonts.clone())?,
+        };
 
         for (index, entry) in outline[start..start + count].iter().enumerate() {
             let indent = entry.depth.saturating_mul(14).min(width as usize / 2);
@@ -1597,6 +1606,7 @@ impl RenderEngine {
                 (r, g, b),
             );
         }
+        self.outline_text = Some(engine);
 
         Ok(Some(PageBitmap {
             width,
