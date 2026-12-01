@@ -22,7 +22,6 @@ use crate::fonts::FontCatalog;
 pub struct TextTarget<'a> {
     pixels: &'a mut [u32],
     width: u32,
-    height: u32,
     clip_y0: i32,
     clip_y1: i32,
 }
@@ -41,7 +40,6 @@ impl<'a> TextTarget<'a> {
         Self {
             pixels,
             width,
-            height,
             clip_y0,
             clip_y1,
         }
@@ -278,21 +276,10 @@ impl TextEngine {
         let face = chain
             .iter()
             .copied()
-            .find(|face| self.supports(*face, ch))
+            .find(|face| self.catalog.face_has_char(*face, ch))
             .unwrap_or(primary);
         self.char_faces.insert((weight, ch), face);
         face
-    }
-
-    fn supports(&self, face: ID, ch: char) -> bool {
-        self.catalog
-            .db()
-            .with_face_data(face, |data, index| {
-                let face = Face::from_bytes(data, index);
-                let font = HarfBuzzFont::new(face);
-                font.get_nominal_glyph(ch).is_some()
-            })
-            .unwrap_or(false)
     }
 
     fn baseline(&self, size: f32, row_height: u32) -> f32 {
@@ -362,14 +349,10 @@ fn draw_sprite(
     );
     let (cr, cg, cb) = color;
     let width = target.width as i32;
-    let height = target.height as i32;
     let x0 = x.max(0);
     let x1 = x.saturating_add(sprite.width as i32).min(width);
-    let y0 = y.max(target.clip_y0).max(0);
-    let y1 = y
-        .saturating_add(sprite.height as i32)
-        .min(target.clip_y1)
-        .min(height);
+    let y0 = y.max(target.clip_y0);
+    let y1 = y.saturating_add(sprite.height as i32).min(target.clip_y1);
     if x0 >= x1 || y0 >= y1 {
         return;
     }

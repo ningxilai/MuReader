@@ -205,9 +205,6 @@ fn scale_section_page(section: &Section, page_count: Option<usize>) -> usize {
 
 fn parse(text: &str, max_entries: usize) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
-    if max_entries == 0 {
-        return entries;
-    }
     // Sections belong to the file mark above them, so remember which entry a
     // `+` line extends. A duplicate document path merges into the earlier
     // entry instead of creating a second one.
@@ -374,12 +371,11 @@ fn unescape_path(value: &str) -> PathBuf {
             Some('n') => path.push('\n'),
             Some('r') => path.push('\r'),
             Some('t') => path.push('\t'),
-            Some('\\') => path.push('\\'),
+            Some('\\') | None => path.push('\\'),
             Some(other) => {
                 path.push('\\');
                 path.push(other);
             }
-            None => path.push('\\'),
         }
     }
     PathBuf::from(path)

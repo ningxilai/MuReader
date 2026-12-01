@@ -254,7 +254,7 @@ impl FontCatalog {
         total
     }
 
-    fn face_has_char(&self, id: ID, ch: char) -> bool {
+    pub(crate) fn face_has_char(&self, id: ID, ch: char) -> bool {
         self.db
             .with_face_data(id, |data, index| {
                 let face = Face::from_bytes(data, index);

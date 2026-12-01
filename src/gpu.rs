@@ -413,7 +413,7 @@ impl GpuRenderer {
     }
 
     fn new_texture(&self, revision: u64, bitmap: &PageBitmap, max_texture: u32) -> GpuTexture {
-        let tile_size = max_texture.max(1);
+        let tile_size = max_texture;
         let mut tiles = Vec::new();
         let mut y = 0;
         while y < bitmap.height {

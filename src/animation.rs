@@ -266,7 +266,6 @@ fn glide_frame(remaining: f32, total: f32, dt: f32) -> (f32, f32) {
     }
     let direction = remaining.signum();
     let distance = remaining.abs();
-    let total = total.abs().max(distance);
     let elapsed = (total / distance).sqrt();
     let next = total / (elapsed + dt / SCROLL_GLIDE_TAU).powi(2);
     let max_step = SCROLL_GLIDE_MAX_SPEED * dt;

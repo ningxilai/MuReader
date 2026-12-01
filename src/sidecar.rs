@@ -174,11 +174,8 @@ fn sanitize_name(raw: &str) -> String {
         name.push(ch);
     }
     let name = truncate_name(name.trim_matches(is_name_edge));
-    if name.is_empty() || name == "." || name == ".." {
+    if name.is_empty() {
         return "document".to_string();
-    }
-    if name.starts_with('.') {
-        return format!("_{name}");
     }
     name.to_string()
 }
@@ -224,9 +221,6 @@ pub fn load(document: &Path) -> Option<Loaded> {
 /// for formats that never use a sidecar. A missing sidecar is normal and
 /// silent; an unreadable or oversized one is reported as [`Loaded::Failed`].
 pub fn load_from_dir(document: &Path, dir: &Path) -> Option<Loaded> {
-    if !is_reflowable_path(document) {
-        return None;
-    }
     let path = match file_for(document, dir) {
         Ok(Some(path)) => path,
         Ok(None) => return None,

@@ -1377,24 +1377,6 @@ impl App {
         }
     }
 
-    fn scroll_down_or_next(&mut self) {
-        let (_, viewport_h) = self.viewport();
-        if self.scroll_mode() {
-            self.scroll_smoothly(viewport_h as f32 * 0.9);
-        } else {
-            self.scroll_page_step(viewport_h as f32 * 0.9);
-        }
-    }
-
-    fn scroll_up_or_prev(&mut self) {
-        let (_, viewport_h) = self.viewport();
-        if self.scroll_mode() {
-            self.scroll_smoothly(-(viewport_h as f32 * 0.9));
-        } else {
-            self.scroll_page_step(-(viewport_h as f32 * 0.9));
-        }
-    }
-
     fn scroll_line_down(&mut self) {
         let step = self.scroll_line_step();
         if self.scroll_mode() {
@@ -3368,8 +3350,8 @@ impl App {
             Action::PrevPage => self.prev_page(),
             Action::FirstPage => self.first_page(),
             Action::LastPage => self.last_page(),
-            Action::ScrollDown => self.scroll_down_or_next(),
-            Action::ScrollUp => self.scroll_up_or_prev(),
+            Action::ScrollDown => self.scroll_down_screen(),
+            Action::ScrollUp => self.scroll_up_screen(),
             Action::ScrollLineDown => self.scroll_line_down(),
             Action::ScrollLineUp => self.scroll_line_up(),
             Action::ScrollDownScreen => self.scroll_down_screen(),
@@ -4095,7 +4077,7 @@ impl App {
             }
         } else if self.scroll_mode() {
             self.finish_animation();
-            if smooth && self.scroll_mode() {
+            if smooth {
                 // Discrete wheel notches glide like the key steps.
                 self.scroll_smoothly(-dy);
             } else {
@@ -4136,16 +4118,24 @@ impl App {
         clip: Rect,
     ) {
         let scaled = |value: u32| (value as f32 * scale).round() as i32;
-        for highlight in &self.highlights {
+        let emit = |list: &mut DrawList, rect: &HighlightRect, color: u32, alpha: f32| {
             list.solid(
                 Rect::new(
-                    origin_x + scaled(highlight.x0),
-                    y0 + scaled(highlight.y0),
-                    (scaled(highlight.x1) - scaled(highlight.x0)).max(1),
-                    (scaled(highlight.y1) - scaled(highlight.y0)).max(1),
+                    origin_x + scaled(rect.x0),
+                    y0 + scaled(rect.y0),
+                    (scaled(rect.x1) - scaled(rect.x0)).max(1),
+                    (scaled(rect.y1) - scaled(rect.y0)).max(1),
                 ),
-                rgb(self.theme.search_highlight, self.theme.search_alpha),
+                rgb(color, alpha),
                 clip,
+            );
+        };
+        for highlight in &self.highlights {
+            emit(
+                list,
+                highlight,
+                self.theme.search_highlight,
+                self.theme.search_alpha,
             );
         }
 
@@ -4154,15 +4144,11 @@ impl App {
             if start < self.text.chars.len() {
                 let end = end.min(self.text.chars.len() - 1);
                 for ch in &self.text.chars[start..=end] {
-                    list.solid(
-                        Rect::new(
-                            origin_x + scaled(ch.rect.x0),
-                            y0 + scaled(ch.rect.y0),
-                            (scaled(ch.rect.x1) - scaled(ch.rect.x0)).max(1),
-                            (scaled(ch.rect.y1) - scaled(ch.rect.y0)).max(1),
-                        ),
-                        rgb(self.theme.selection_highlight, self.theme.selection_alpha),
-                        clip,
+                    emit(
+                        list,
+                        &ch.rect,
+                        self.theme.selection_highlight,
+                        self.theme.selection_alpha,
                     );
                 }
             }
@@ -4251,7 +4237,7 @@ impl App {
                 if let Some((from, to, to_width, progress)) = self.crossfade() {
                     // Both windows are the same size, so they share one
                     // destination rect. The old spread stays opaque and the
-                    // new one is blended on top: exactly `mix(old, new, t)`.
+                    // new one is blended on top: exactly `blend(old, new, t)`.
                     let dst = Rect::new(window_left, y0, display_width, bh);
                     let envelope = 4.0 * progress * (1.0 - progress);
                     let blur = CROSSFADE_BLUR_PX / scale.max(0.01) * envelope;
@@ -4869,8 +4855,7 @@ fn outline_window_request(
     let count = viewport_rows
         .saturating_add(64)
         .max(OUTLINE_WINDOW_MIN_ROWS)
-        .min(len - start)
-        .max(1);
+        .min(len - start);
     Some((start, count))
 }
 

@@ -831,10 +831,7 @@ impl RenderEngine {
         self.outline = build_outline(&self.doc, count);
         self.page = self
             .find_anchor(anchor.as_deref(), old_page, count)
-            .unwrap_or_else(|| {
-                let scaled = old_page * count / old_count.max(1);
-                scaled.min(count.saturating_sub(1))
-            });
+            .unwrap_or_else(|| old_page * count / old_count);
         self.skip_blank_forward();
         Ok(true)
     }
@@ -875,10 +872,8 @@ impl RenderEngine {
         let end = (old_page + 16).min(count);
         let mut tried = vec![false; count];
         let mut order = Vec::with_capacity(count);
-        for page_no in start..end {
-            if let Some(seen) = tried.get_mut(page_no) {
-                *seen = true;
-            }
+        for (page_no, seen) in tried.iter_mut().enumerate().take(end).skip(start) {
+            *seen = true;
             order.push(page_no);
         }
         for (page_no, seen) in tried.iter().enumerate() {
@@ -1482,12 +1477,12 @@ impl RenderEngine {
         if budget <= 0.0 {
             return DEFAULT_WINDOW;
         }
-        let lower = budget.floor().max(1.0) as usize;
-        let upper = (lower + 1).min(count.max(1));
+        let lower = budget.floor() as usize;
+        let upper = (lower + 1).min(count);
         let fraction = (budget - lower as f64).clamp(0.0, 1.0);
         let mut cache = BTreeMap::new();
         let low = self.sampled_canvas(count, lower, &mut cache);
-        if fraction <= f64::EPSILON || upper <= lower {
+        if fraction <= f64::EPSILON {
             low
         } else {
             let high = self.sampled_canvas(count, upper, &mut cache);
@@ -1519,7 +1514,7 @@ impl RenderEngine {
         let page = self.doc.load_page(page_no as i32).ok()?;
         let bounds = page.bounds().ok()?;
         let (width, height) = rotated_size(&bounds, self.rotation);
-        let scale = BOOK_SAMPLE_SIZE / width.max(height).max(1.0);
+        let scale = BOOK_SAMPLE_SIZE / width.max(height);
         let ctm = self.ctm_for(&bounds, scale);
         let pixmap = page
             .to_pixmap(&ctm, &Colorspace::device_rgb(), false, true)
@@ -2144,15 +2139,12 @@ impl RenderEngine {
             .first()
             .ok_or_else(|| "no page to render".to_string())?;
 
-        // Collapse duplicate or out-of-range page numbers before rendering.
+        // Drop page numbers past the end before rendering.
         let mut numbers = vec![first_no];
         let mut pages = vec![first_no + 1];
         for &page_no in page_numbers.iter().skip(1) {
             if self.page_count.is_some_and(|count| page_no >= count) {
                 break;
-            }
-            if numbers.contains(&page_no) {
-                continue;
             }
             numbers.push(page_no);
             pages.push(page_no + 1);
@@ -2452,44 +2444,13 @@ fn compose_pages(
     for (index, page) in pages.iter().enumerate() {
         let x = offsets[index];
         blit_bitmap(&mut pixels, width, &page.bitmap, x, 0);
-        for rect in &page.highlights {
-            highlights.push(HighlightRect {
-                x0: rect.x0 + x,
-                x1: rect.x1 + x,
-                ..*rect
-            });
-        }
-        for link in &page.links {
-            let mut link = link.clone();
-            link.bounds.x0 += x;
-            link.bounds.x1 += x;
-            links.push(link);
-        }
         let char_offset = text.chars.len();
         let line_offset = text.lines.len();
-        for ch in &page.text.chars {
-            text.chars.push(TextChar {
-                rect: HighlightRect {
-                    x0: ch.rect.x0 + x,
-                    x1: ch.rect.x1 + x,
-                    ..ch.rect
-                },
-                line: ch.line + line_offset,
-                ..*ch
-            });
-        }
-        for line in &page.text.lines {
-            text.lines.push(TextLine {
-                start: line.start + char_offset,
-                end: line.end + char_offset,
-                rect: HighlightRect {
-                    x0: line.rect.x0 + x,
-                    x1: line.rect.x1 + x,
-                    ..line.rect
-                },
-                vertical: line.vertical,
-            });
-        }
+        let page = page.translated(x, 0, char_offset, line_offset);
+        highlights.extend(page.highlights);
+        links.extend(page.links);
+        text.chars.extend(page.text.chars);
+        text.lines.extend(page.text.lines);
     }
     PageRender {
         bitmap: PageBitmap {
@@ -2578,11 +2539,7 @@ fn compose_pages_vertical(pages: &[&PageRender], gaps: &[u32], background: u32) 
             .saturating_add(page.bitmap.height)
             .saturating_add(gaps.get(index).copied().unwrap_or(0));
     }
-    let height = y.saturating_sub(
-        gaps.get(pages.len().saturating_sub(1))
-            .copied()
-            .unwrap_or(0),
-    );
+    let height = y;
     let mut pixels = vec![background; width as usize * height as usize];
 
     let mut highlights = Vec::new();
@@ -2681,9 +2638,7 @@ fn text_layer_from_page(page: &TextPage, ctm: &Matrix, width: u32, height: u32) 
             let start = layer.chars.len();
             let mut line_rect: Option<HighlightRect> = None;
             for ch in line.chars {
-                let Some(rect) = text_rect_from_quad(&ch.quad, ctm, width, height) else {
-                    continue;
-                };
+                let rect = text_rect_from_quad(&ch.quad, ctm, width, height);
                 layer.chars.push(TextChar {
                     ch: ch.ch,
                     rect,
@@ -2925,6 +2880,30 @@ fn quad_from_bounds(bounds: (f32, f32, f32, f32)) -> Quad {
     )
 }
 
+/// Transform points and return their axis-aligned bounds.
+fn transformed_bounds(
+    points: impl IntoIterator<Item = Point>,
+    ctm: &Matrix,
+) -> (f32, f32, f32, f32) {
+    points.into_iter().fold(
+        (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ),
+        |(min_x, min_y, max_x, max_y), point| {
+            let p = point.transform(ctm);
+            (
+                min_x.min(p.x),
+                min_y.min(p.y),
+                max_x.max(p.x),
+                max_y.max(p.y),
+            )
+        },
+    )
+}
+
 fn link_rect(bounds: &Rect, ctm: &Matrix, width: u32, height: u32) -> Option<HighlightRect> {
     let corners = [
         Point::new(bounds.x0, bounds.y0),
@@ -2932,17 +2911,7 @@ fn link_rect(bounds: &Rect, ctm: &Matrix, width: u32, height: u32) -> Option<Hig
         Point::new(bounds.x0, bounds.y1),
         Point::new(bounds.x1, bounds.y1),
     ];
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for corner in corners {
-        let point = corner.transform(ctm);
-        min_x = min_x.min(point.x);
-        min_y = min_y.min(point.y);
-        max_x = max_x.max(point.x);
-        max_y = max_y.max(point.y);
-    }
+    let (min_x, min_y, max_x, max_y) = transformed_bounds(corners, ctm);
     let x0 = min_x.max(0.0).min(width as f32) as u32;
     let y0 = min_y.max(0.0).min(height as f32) as u32;
     let x1 = max_x.max(0.0).min(width as f32) as u32;
@@ -2950,28 +2919,16 @@ fn link_rect(bounds: &Rect, ctm: &Matrix, width: u32, height: u32) -> Option<Hig
     (x0 < x1 && y0 < y1).then_some(HighlightRect { x0, y0, x1, y1 })
 }
 
-fn text_rect_from_quad(
-    quad: &Quad,
-    ctm: &Matrix,
-    width: u32,
-    height: u32,
-) -> Option<HighlightRect> {
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for point in [quad.ul, quad.ur, quad.ll, quad.lr] {
-        let p = point.transform(ctm);
-        min_x = min_x.min(p.x);
-        min_y = min_y.min(p.y);
-        max_x = max_x.max(p.x);
-        max_y = max_y.max(p.y);
-    }
+/// Map a glyph quad into bitmap pixels. Unlike `link_rect`, this keeps
+/// degenerate rects so the text layer stays aligned with the text page.
+fn text_rect_from_quad(quad: &Quad, ctm: &Matrix, width: u32, height: u32) -> HighlightRect {
+    let (min_x, min_y, max_x, max_y) =
+        transformed_bounds([quad.ul, quad.ur, quad.ll, quad.lr], ctm);
     let x0 = min_x.floor().clamp(0.0, width as f32) as u32;
     let y0 = min_y.floor().clamp(0.0, height as f32) as u32;
     let x1 = max_x.ceil().clamp(0.0, width as f32) as u32;
     let y1 = max_y.ceil().clamp(0.0, height as f32) as u32;
-    Some(HighlightRect { x0, y0, x1, y1 })
+    HighlightRect { x0, y0, x1, y1 }
 }
 
 fn union_rect(a: HighlightRect, b: HighlightRect) -> HighlightRect {
@@ -2989,17 +2946,8 @@ fn highlight_from_quad(
     width: u32,
     height: u32,
 ) -> Option<HighlightRect> {
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for point in [quad.ul, quad.ur, quad.ll, quad.lr] {
-        let p = point.transform(ctm);
-        min_x = min_x.min(p.x);
-        min_y = min_y.min(p.y);
-        max_x = max_x.max(p.x);
-        max_y = max_y.max(p.y);
-    }
+    let (min_x, min_y, max_x, max_y) =
+        transformed_bounds([quad.ul, quad.ur, quad.ll, quad.lr], ctm);
     let x0 = min_x.floor().max(0.0) as u32;
     let y0 = min_y.floor().max(0.0) as u32;
     let x1 = max_x.ceil().min(width as f32) as u32;
@@ -3091,10 +3039,12 @@ fn crop_bitmap(bitmap: &PageBitmap, crop: BitmapCrop) -> PageBitmap {
             pixels: bitmap.pixels.clone(),
         };
     }
-    let x = crop.x.min(bitmap.width - 1);
-    let y = crop.y.min(bitmap.height - 1);
-    let width = crop.width.min(bitmap.width - x).max(1);
-    let height = crop.height.min(bitmap.height - y).max(1);
+    let BitmapCrop {
+        x,
+        y,
+        width,
+        height,
+    } = crop;
     let mut pixels = Vec::with_capacity(width as usize * height as usize);
     for row in 0..height {
         let start = ((y + row) * bitmap.width + x) as usize;
@@ -3140,8 +3090,7 @@ fn sample_page_background(bitmap: &PageBitmap) -> u32 {
     counts
         .into_iter()
         .max_by_key(|&(color, count)| (count, std::cmp::Reverse(color)))
-        .map(|(color, _)| color)
-        .unwrap_or(0x00ff_ffff)
+        .map_or(0x00ff_ffff, |(color, _)| color)
 }
 
 fn fit_page_scale(page_w: f32, page_h: f32, available_w: f32, available_h: f32) -> f32 {
@@ -5452,7 +5401,7 @@ mod tests {
     }
 
     #[test]
-    fn interpolated_book_color_can_drive_theme_and_palette() {
+    fn interpolated_book_sample_can_drive_theme_and_palette() {
         // The sample is independent of both mechanisms, but its result is an
         // ordinary color: the UI can derive a theme from it, and the optional
         // eye-comfort palette can then tune that theme.

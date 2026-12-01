@@ -462,9 +462,7 @@ impl MenuKeymap {
             {
                 continue;
             }
-            let Some(next) = binding.keys.get(self.pending.len()) else {
-                continue;
-            };
+            let next = &binding.keys[self.pending.len()];
             let candidate = MenuCandidate {
                 key: next.label(),
                 action: binding.action,

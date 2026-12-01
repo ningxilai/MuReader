@@ -196,9 +196,7 @@ fn layout_paragraph_at(text: &str, font_size: f32, measure: impl Fn(&str) -> f32
     // prefix[k] is the sum of boxes [0, k) and the glue between them.
     // A line [i, k) removes the glue immediately before box i.
     let mut prefix = vec![0.0f32; units.len() + 1];
-    if !units.is_empty() {
-        prefix[1] = units[0].width;
-    }
+    prefix[1] = units[0].width;
     for j in 2..=units.len() {
         prefix[j] = prefix[j - 1] + units[j - 2].space + units[j - 1].width;
     }
@@ -297,11 +295,7 @@ fn dp_breaks(
                 if previous_fitness(&fitness_at, start).abs_diff(fitness) > 1 {
                     demerits += FITNESS_PENALTY;
                 }
-                if end_hyphen {
-                    let run = hyphen_run[start] + 1;
-                    demerits +=
-                        HYPHEN_PENALTY.powi(2) + CONSECUTIVE_HYPHEN_PENALTY * (run * run) as f32;
-                }
+                demerits += hyphen_demerits(end_hyphen, hyphen_run[start] + 1);
                 demerits
             };
 

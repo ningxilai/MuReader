@@ -311,9 +311,8 @@ fn first_font_family(value: &str) -> Option<String> {
     let mut parser = Parser::new(value);
     loop {
         match parser.next_including_whitespace_and_comments() {
-            Ok(Token::Ident(name)) => return Some(name.to_string()),
-            Ok(Token::QuotedString(name)) => return Some(name.to_string()),
-            Ok(Token::WhiteSpace(_)) | Ok(Token::Comment(_)) => {}
+            Ok(Token::Ident(name) | Token::QuotedString(name)) => return Some(name.to_string()),
+            Ok(Token::WhiteSpace(_) | Token::Comment(_)) => {}
             Ok(_) | Err(_) => return None,
         }
     }
@@ -434,7 +433,7 @@ struct AtPrelude {
     kind: AtKind,
 }
 
-fn parse_declarations<'i>(input: &mut Parser<'i>) -> Result<Vec<Declaration>, ParseError<()>> {
+fn parse_declarations(input: &mut Parser<'_>) -> Result<Vec<Declaration>, ParseError<()>> {
     let mut declarations = Vec::new();
     let mut parser = DeclarationList;
     for declaration in RuleBodyParser::new(input, &mut parser).flatten() {
@@ -769,9 +768,6 @@ fn path_is_safe(path: &str) -> bool {
 
 /// Decode `%XX` escapes the way MuPDF does. Invalid escapes stay literal.
 fn percent_decode(value: &str) -> Option<String> {
-    if !value.contains('%') {
-        return None;
-    }
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;

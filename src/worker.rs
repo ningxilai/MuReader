@@ -182,14 +182,10 @@ fn run(
                 if let Some(page) = page {
                     opened.goto_page(page);
                 }
+                let _ =
+                    proxy.send_event(UserEvent::Worker(Event::Outline(opened.outline().to_vec())));
+                render_and_send(&mut opened, &proxy);
                 engine = Some(opened);
-                if let Some(engine) = engine.as_ref() {
-                    let _ = proxy
-                        .send_event(UserEvent::Worker(Event::Outline(engine.outline().to_vec())));
-                }
-                if let Some(engine) = engine.as_mut() {
-                    render_and_send(engine, &proxy);
-                }
             }
             Command::NextPage => {
                 if let Some(engine) = engine.as_mut() {

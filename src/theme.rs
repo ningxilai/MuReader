@@ -298,7 +298,7 @@ impl Theme {
                 shade(text, -0.35)
             }
         });
-        let accent_text = blend(accent, if dark { 0x00ff_ffff } else { 0x0000_0000 }, 0.18);
+        let accent_text = derived_accent_text(accent, dark);
         Self {
             dark,
             window,
@@ -352,11 +352,7 @@ impl Theme {
         self.chip_selected = blend(self.chip, accent, 0.22);
         self.chip_border_selected = blend(self.chip_border, accent, 0.65);
         self.scrollbar_thumb = blend(self.panel, accent, 0.55);
-        let accent_text = blend(
-            accent,
-            if self.dark { 0x00ff_ffff } else { 0x0000_0000 },
-            0.18,
-        );
+        let accent_text = derived_accent_text(accent, self.dark);
         self.key_text_selected = accent_text;
         self.footer_echo = accent_text;
     }
@@ -367,6 +363,11 @@ impl Theme {
         self.loading_border = border;
         self.outline_border = border;
     }
+}
+
+/// The accent color adjusted for selected-key text on either theme.
+fn derived_accent_text(accent: u32, dark: bool) -> u32 {
+    blend(accent, if dark { 0x00ff_ffff } else { 0x0000_0000 }, 0.18)
 }
 
 /// Blend two `0x00RRGGBB` colors. `t` is clamped to `[0, 1]`.
