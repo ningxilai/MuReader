@@ -23,8 +23,8 @@ use std::collections::BTreeMap;
 
 use cssparser::{
     serialize_identifier, AtRuleParser, BasicParseErrorKind, CowRcStr, DeclarationParser,
-    ParseError, Parser, ParserInput, ParserState, QualifiedRuleParser, RuleBodyItemParser,
-    RuleBodyParser, StyleSheetParser, ToCss, Token,
+    ParseError, Parser, ParserState, QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser,
+    StyleSheetParser, ToCss, Token,
 };
 
 /// Largest absolute number accepted in a sidecar value. A reading layout is
@@ -166,8 +166,7 @@ impl StyleSheet {
     /// skipped; a malformed construct never aborts the whole sheet.
     pub fn parse(text: &str) -> Self {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let mut input = ParserInput::new(text);
-        let mut parser = Parser::new(&mut input);
+        let mut parser = Parser::new(text);
         let mut rules = RuleParser::default();
         for _ in StyleSheetParser::new(&mut parser, &mut rules) {
             // `RuleParser` records every valid rule itself. Errors are already
@@ -288,14 +287,9 @@ fn supported_property(name: &str) -> bool {
 /// value as a path, so a list or `format()` suffix would be treated as part of
 /// the filename.
 fn src_is_safe(value: &str) -> bool {
-    let mut input = ParserInput::new(value);
-    let mut parser = Parser::new(&mut input);
+    let mut parser = Parser::new(value);
     let mut url = None;
-    loop {
-        let token = match parser.next_including_whitespace_and_comments() {
-            Ok(token) => token,
-            Err(_) => break,
-        };
+    while let Ok(token) = parser.next_including_whitespace_and_comments() {
         match token {
             Token::WhiteSpace(_) | Token::Comment(_) => {}
             Token::UnquotedUrl(value) if url.is_none() => url = Some(value.to_string()),
@@ -314,8 +308,7 @@ fn src_is_safe(value: &str) -> bool {
 /// The first family in a `font-family` value. A `var()` or other function is
 /// not a literal family, so it yields `None` and the caller keeps looking.
 fn first_font_family(value: &str) -> Option<String> {
-    let mut input = ParserInput::new(value);
-    let mut parser = Parser::new(&mut input);
+    let mut parser = Parser::new(value);
     loop {
         match parser.next_including_whitespace_and_comments() {
             Ok(Token::Ident(name)) => return Some(name.to_string()),
@@ -363,24 +356,24 @@ impl<'i> QualifiedRuleParser<'i> for RuleParser {
     type QualifiedRule = ();
     type Error = ();
 
-    fn parse_prelude<'t>(
+    fn parse_prelude(
         &mut self,
-        input: &mut Parser<'i, 't>,
-    ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
+        input: &mut Parser<'i>,
+    ) -> Result<Self::Prelude, ParseError<Self::Error>> {
         let nodes = parse_nodes(input, 0)?;
         let prelude = serialize(&nodes);
         if prelude.is_empty() {
-            return Err(input.new_custom_error(()));
+            return Err(ParseError::unexpected_token());
         }
         Ok(prelude)
     }
 
-    fn parse_block<'t>(
+    fn parse_block(
         &mut self,
         prelude: Self::Prelude,
         _start: &ParserState,
-        input: &mut Parser<'i, 't>,
-    ) -> Result<Self::QualifiedRule, ParseError<'i, Self::Error>> {
+        input: &mut Parser<'i>,
+    ) -> Result<Self::QualifiedRule, ParseError<Self::Error>> {
         let declarations = parse_declarations(input)?;
         self.sheet.rules.push(Rule {
             selectors: prelude,
@@ -395,11 +388,11 @@ impl<'i> AtRuleParser<'i> for RuleParser {
     type AtRule = ();
     type Error = ();
 
-    fn parse_prelude<'t>(
+    fn parse_prelude(
         &mut self,
         name: CowRcStr<'i>,
-        input: &mut Parser<'i, 't>,
-    ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
+        input: &mut Parser<'i>,
+    ) -> Result<Self::Prelude, ParseError<Self::Error>> {
         let kind = if name.eq_ignore_ascii_case("font-face") {
             AtKind::FontFace
         } else if name.eq_ignore_ascii_case("page") {
@@ -407,7 +400,7 @@ impl<'i> AtRuleParser<'i> for RuleParser {
         } else {
             // MuPDF ignores every other at-rule, including `@media`,
             // `@import`, `@supports` and `@layer`.
-            return Err(input.new_custom_error(()));
+            return Err(ParseError::unexpected_token());
         };
         // Consume the prelude even though both supported at-rules ignore it.
         // `@font-face` has no prelude; `@page` may carry `:first` or `:left`,
@@ -416,12 +409,12 @@ impl<'i> AtRuleParser<'i> for RuleParser {
         Ok(AtPrelude { kind })
     }
 
-    fn parse_block<'t>(
+    fn parse_block(
         &mut self,
         prelude: Self::Prelude,
         _start: &ParserState,
-        input: &mut Parser<'i, 't>,
-    ) -> Result<Self::AtRule, ParseError<'i, Self::Error>> {
+        input: &mut Parser<'i>,
+    ) -> Result<Self::AtRule, ParseError<Self::Error>> {
         let declarations = parse_declarations(input)?;
         match prelude.kind {
             AtKind::FontFace => self.sheet.font_faces.push(declarations),
@@ -441,9 +434,7 @@ struct AtPrelude {
     kind: AtKind,
 }
 
-fn parse_declarations<'i, 't>(
-    input: &mut Parser<'i, 't>,
-) -> Result<Vec<Declaration>, ParseError<'i, ()>> {
+fn parse_declarations<'i>(input: &mut Parser<'i>) -> Result<Vec<Declaration>, ParseError<()>> {
     let mut declarations = Vec::new();
     let mut parser = DeclarationList;
     for declaration in RuleBodyParser::new(input, &mut parser).flatten() {
@@ -460,17 +451,17 @@ impl<'i> DeclarationParser<'i> for DeclarationList {
     type Declaration = Declaration;
     type Error = ();
 
-    fn parse_value<'t>(
+    fn parse_value(
         &mut self,
         name: CowRcStr<'i>,
-        input: &mut Parser<'i, 't>,
+        input: &mut Parser<'i>,
         _declaration_start: &ParserState,
-    ) -> Result<Self::Declaration, ParseError<'i, Self::Error>> {
+    ) -> Result<Self::Declaration, ParseError<Self::Error>> {
         let nodes = parse_nodes(input, 0)?;
         let (nodes, important) = strip_important(nodes);
         let value = serialize(&nodes);
         if value.is_empty() {
-            return Err(input.new_custom_error(()));
+            return Err(ParseError::unexpected_token());
         }
         let name = if name.starts_with("--") {
             name.to_string()
@@ -508,12 +499,9 @@ impl<'i> RuleBodyItemParser<'i, Declaration, ()> for DeclarationList {
 }
 
 /// Consume a component-value list, descending into functions and blocks.
-fn parse_nodes<'i, 't>(
-    input: &mut Parser<'i, 't>,
-    depth: usize,
-) -> Result<Vec<Node>, ParseError<'i, ()>> {
+fn parse_nodes<'i>(input: &mut Parser<'i>, depth: usize) -> Result<Vec<Node>, ParseError<()>> {
     if depth > MAX_DEPTH {
-        return Err(input.new_custom_error(()));
+        return Err(ParseError::unexpected_token());
     }
     let mut nodes = Vec::new();
     loop {
@@ -521,7 +509,7 @@ fn parse_nodes<'i, 't>(
             Ok(token) => token.clone(),
             Err(error) => match error.kind {
                 BasicParseErrorKind::EndOfInput => break,
-                _ => return Err(input.new_custom_error(())),
+                _ => return Err(ParseError::unexpected_token()),
             },
         };
         match token {
@@ -531,7 +519,7 @@ fn parse_nodes<'i, 't>(
                 let children = input.parse_nested_block(|nested| parse_nodes(nested, depth + 1))?;
                 let mut serialized = String::new();
                 if serialize_identifier(&name, &mut serialized).is_err() {
-                    return Err(input.new_custom_error(()));
+                    return Err(ParseError::unexpected_token());
                 }
                 nodes.push(Node::Function(serialized, children));
             }
@@ -547,11 +535,11 @@ fn parse_nodes<'i, 't>(
                 let children = input.parse_nested_block(|nested| parse_nodes(nested, depth + 1))?;
                 nodes.push(Node::Block('{', children));
             }
-            Token::BadUrl(_) | Token::BadString(_) => return Err(input.new_custom_error(())),
+            Token::BadUrl(_) | Token::BadString(_) => return Err(ParseError::unexpected_token()),
             Token::CloseParenthesis | Token::CloseSquareBracket | Token::CloseCurlyBracket => {
-                return Err(input.new_custom_error(()))
+                return Err(ParseError::unexpected_token())
             }
-            Token::CDO | Token::CDC => return Err(input.new_custom_error(())),
+            Token::CDO | Token::CDC => return Err(ParseError::unexpected_token()),
             token => {
                 let mut text = String::new();
                 let _ = token.to_css(&mut text);
@@ -640,8 +628,7 @@ fn selectors_are_safe(selectors: &str) -> bool {
     if selectors.trim().is_empty() {
         return false;
     }
-    let mut input = ParserInput::new(selectors);
-    let mut parser = Parser::new(&mut input);
+    let mut parser = Parser::new(selectors);
     loop {
         match parser.next_including_whitespace_and_comments() {
             Ok(Token::Semicolon)
@@ -667,16 +654,11 @@ fn value_is_safe(value: &str, allow_url: bool) -> bool {
     if value.trim().is_empty() {
         return false;
     }
-    let mut input = ParserInput::new(value);
-    let mut parser = Parser::new(&mut input);
+    let mut parser = Parser::new(value);
     validate_value(&mut parser, allow_url, 0).is_ok()
 }
 
-fn validate_value<'i, 't>(
-    input: &mut Parser<'i, 't>,
-    allow_url: bool,
-    depth: usize,
-) -> Result<(), ()> {
+fn validate_value<'i>(input: &mut Parser<'i>, allow_url: bool, depth: usize) -> Result<(), ()> {
     if depth > MAX_DEPTH {
         return Err(());
     }
@@ -738,30 +720,27 @@ fn validate_value<'i, 't>(
     Ok(())
 }
 
-fn validate_nested<'i, 't>(
-    input: &mut Parser<'i, 't>,
-    depth: usize,
-) -> Result<(), ParseError<'i, ()>> {
-    validate_value(input, false, depth).map_err(|()| input.new_custom_error(()))
+fn validate_nested<'i>(input: &mut Parser<'i>, depth: usize) -> Result<(), ParseError<()>> {
+    validate_value(input, false, depth).map_err(|()| ParseError::unexpected_token())
 }
 
-fn parse_quoted_url<'i, 't>(input: &mut Parser<'i, 't>) -> Result<String, ParseError<'i, ()>> {
+fn parse_quoted_url<'i>(input: &mut Parser<'i>) -> Result<String, ParseError<()>> {
     let mut url = None;
     loop {
         let token = match input.next_including_whitespace_and_comments() {
             Ok(token) => token,
             Err(error) => match error.kind {
                 BasicParseErrorKind::EndOfInput => break,
-                _ => return Err(input.new_custom_error(())),
+                _ => return Err(ParseError::unexpected_token()),
             },
         };
         match token {
             Token::WhiteSpace(_) | Token::Comment(_) => {}
             Token::QuotedString(value) if url.is_none() => url = Some(value.to_string()),
-            _ => return Err(input.new_custom_error(())),
+            _ => return Err(ParseError::unexpected_token()),
         }
     }
-    url.ok_or_else(|| input.new_custom_error(()))
+    url.ok_or_else(ParseError::unexpected_token)
 }
 
 /// Keep URLs inside the document archive. Absolute paths and schemes could

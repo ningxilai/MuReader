@@ -23,6 +23,11 @@ builds reproducible. This keeps the MuPDF C changes in the fork instead of
 vendoring the whole C source tree in this repository. Cargo fetches the fork
 and its MuPDF submodules during the first build.
 
+MuPDF already bundles HarfBuzz, so `harfbuzz_rs` is built against the system
+HarfBuzz (`default-features = false`) instead of compiling a second copy;
+linking both produces duplicate symbols. Install the HarfBuzz development
+package (`harfbuzz` / `libharfbuzz-dev`, visible to `pkg-config`) first.
+
 ## Test
 
 ```bash

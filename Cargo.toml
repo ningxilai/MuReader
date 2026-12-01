@@ -11,9 +11,9 @@ description = "MuReader: standalone MuPDF document reader"
 [dependencies]
 ab_glyph = "0.2"
 bytemuck = { version = "1", features = ["derive"] }
-cssparser = "0.37"
+cssparser = "0.38"
 fontdb = "0.24"
-harfbuzz_rs = "2"
+harfbuzz_rs = { version = "3", default-features = false }
 hypher = "0.1"
 libc = "0.2"
 mupdf = { git = "https://github.com/ningxilai/mupdf-rs", rev = "1b6cd63a4bd3b28e1d73a4e81bbb9f3ceacedff8", default-features = false, features = [
@@ -30,10 +30,10 @@ mupdf = { git = "https://github.com/ningxilai/mupdf-rs", rev = "1b6cd63a4bd3b28e
 mupdf-fonts-droid = "0.8"
 mupdf-fonts-noto = "0.8"
 pollster = "1"
-rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", features = ["derive"] }
-sha2 = "0.10"
-toml = "0.8"
+sha2 = "0.11"
+toml = "1"
 ttf-parser = "0.25"
 unicode-bidi = "0.3"
 unicode-bidi-mirroring = "0.4"
