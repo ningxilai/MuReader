@@ -175,6 +175,10 @@ fn source_color(color: u32, hpluv: bool) -> (f32, f32, f32) {
 }
 
 fn palette_hues(base_hue: f32, options: &Options) -> Vec<f32> {
+    debug_assert!(
+        options.colors >= 1,
+        "normalized options always request at least one palette color"
+    );
     (0..options.colors)
         .map(|index| {
             (base_hue + index as f32 * options.step as f32 / options.colors as f32 * 360.0)
@@ -290,6 +294,8 @@ pub fn css(palette: &Palette) -> String {
 }
 
 fn closest_hue(hues: &[f32], colors: &[u32], target: f32) -> Option<u32> {
+    debug_assert!(!hues.is_empty(), "palette hues are never empty");
+    debug_assert_eq!(hues.len(), colors.len(), "palette colors pair with hues");
     hues.iter()
         .enumerate()
         .min_by(|(_, a), (_, b)| {
@@ -521,6 +527,31 @@ mod tests {
         assert_eq!(palette.background, hpluv_to_rgb(208.8, 9.0, 96.5));
         assert_eq!(palette.text, hpluv_to_rgb(208.8, 9.0, 16.0));
         assert_eq!(palette.accent, hpluv_to_rgb(208.8, 45.0, 45.0));
+    }
+
+    #[test]
+    fn options_clamp_to_a_non_empty_palette() {
+        let none = Options {
+            colors: 0,
+            ..Options::default()
+        }
+        .normalized();
+        let many = Options {
+            colors: usize::MAX,
+            ..Options::default()
+        }
+        .normalized();
+        assert_eq!(none.colors, 1);
+        assert_eq!(many.colors, MAX_COLORS);
+
+        let palette = tune(
+            Theme::html_default(),
+            Options {
+                colors: 0,
+                ..Options::default()
+            },
+        );
+        assert_eq!(palette.colors.len(), 1);
     }
 
     #[test]
