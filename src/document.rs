@@ -31,10 +31,9 @@ use mupdf::{
     TextPage, TextPageFlags, WriteMode,
 };
 
-use crate::book_color;
 use crate::fonts::FontCatalog;
 use crate::outline_text::{TextEngine, TextTarget};
-use crate::theme::{rgb8, OutlineStyle, DEFAULT_WINDOW};
+use crate::theme::{blend, rgb8, OutlineStyle, DEFAULT_WINDOW};
 
 /// No letterboxing around page content. The initial view fits the whole page
 /// into the viewport, which is normally height-constrained but switches to
@@ -1479,7 +1478,7 @@ impl RenderEngine {
         let Some(count) = self.page_count else {
             return DEFAULT_WINDOW;
         };
-        let budget = book_color::sample_budget(count);
+        let budget = sample_budget(count);
         if budget <= 0.0 {
             return DEFAULT_WINDOW;
         }
@@ -1492,7 +1491,7 @@ impl RenderEngine {
             low
         } else {
             let high = self.sampled_canvas(count, upper, &mut cache);
-            book_color::mix(low, high, fraction)
+            blend(low, high, fraction as f32)
         }
     }
 
@@ -1503,14 +1502,16 @@ impl RenderEngine {
         samples: usize,
         cache: &mut BTreeMap<usize, u32>,
     ) -> u32 {
-        let mut points = Vec::with_capacity(samples);
-        for (page_no, position) in book_color::sample_pages(page_count, samples) {
-            let color = *cache
-                .entry(page_no)
-                .or_insert_with(|| self.preview_color(page_no).unwrap_or(0x00ff_ffff));
-            points.push((position, color));
-        }
-        book_color::soft_color(&points)
+        let points: Vec<(f64, u32)> = sample_pages(page_count, samples)
+            .into_iter()
+            .map(|(page_no, position)| {
+                let color = *cache
+                    .entry(page_no)
+                    .or_insert_with(|| self.preview_color(page_no).unwrap_or(0x00ff_ffff));
+                (position, color)
+            })
+            .collect();
+        soft_color(&points)
     }
 
     /// Render one page at preview size and reduce it to its canvas color.
@@ -3224,6 +3225,132 @@ fn truncate_outline_title(title: &str, width: u32, indent: usize) -> String {
     }
     truncated.push('…');
     truncated
+}
+
+/// Smallest target when a book is long enough to spread its samples.
+const MIN_SAMPLES: f64 = 4.0;
+/// Largest target; more tiny previews stop improving the book-wide average.
+const MAX_SAMPLES: f64 = 10.0;
+/// Page count at which the target has covered roughly 63% of its range.
+const SAMPLE_GROWTH_SCALE: f64 = 120.0;
+/// Points used to average the interpolated color curve around the middle.
+const COLOR_WINDOW_STEPS: usize = 9;
+/// Half-width of that evaluation window in normalized book position.
+const COLOR_WINDOW_HALF_WIDTH: f64 = 0.25;
+
+/// Target number of sampled pages as a continuous value. The caller samples
+/// `floor` and `ceil` and mixes by the fraction, which keeps the result stable
+/// when the page count changes.
+fn sample_budget(page_count: usize) -> f64 {
+    if page_count == 0 {
+        return 0.0;
+    }
+    let count = page_count as f64;
+    (MIN_SAMPLES + (MAX_SAMPLES - MIN_SAMPLES) * (1.0 - (-count / SAMPLE_GROWTH_SCALE).exp()))
+        .min(count)
+}
+
+/// Page indices and normalized positions spread evenly across the book.
+/// Sampling bin centers keeps the cover and the last page from dominating.
+/// `samples` is clamped to the page count, so consecutive bins always land on
+/// distinct pages and the final page index stays in range.
+fn sample_pages(page_count: usize, samples: usize) -> Vec<(usize, f64)> {
+    let samples = samples.min(page_count);
+    (0..samples)
+        .map(|slot| {
+            let fraction = (slot as f64 + 0.5) / samples as f64;
+            let page = (fraction * page_count as f64) as usize;
+            let position = if page_count > 1 {
+                page as f64 / (page_count - 1) as f64
+            } else {
+                0.5
+            };
+            (page, position)
+        })
+        .collect()
+}
+
+/// Evaluate the Lagrange interpolant through `samples` at `at`. The
+/// barycentric form avoids expanding the polynomial; channels are interpolated
+/// independently and clamped back to the 8-bit range.
+fn interpolate(samples: &[(f64, u32)], at: f64) -> u32 {
+    match samples {
+        [] => 0x00ff_ffff,
+        [(_, color)] => *color,
+        _ => {
+            let mut weights = Vec::with_capacity(samples.len());
+            for (index, (x, _)) in samples.iter().enumerate() {
+                let denominator: f64 = samples
+                    .iter()
+                    .enumerate()
+                    .filter(|&(other, _)| other != index)
+                    .map(|(_, (other_x, _))| x - other_x)
+                    .product();
+                if denominator.abs() < 1.0e-12 {
+                    return samples[0].1;
+                }
+                weights.push(1.0 / denominator);
+            }
+            let mut terms = Vec::with_capacity(samples.len());
+            let mut sum = 0.0;
+            for (weight, &(x, color)) in weights.iter().zip(samples) {
+                let distance = at - x;
+                if distance.abs() < 1.0e-12 {
+                    return color;
+                }
+                let term = weight / distance;
+                terms.push(term);
+                sum += term;
+            }
+            if sum.abs() < 1.0e-12 {
+                return samples[0].1;
+            }
+            let channels: [f64; 3] = [16u32, 8, 0].map(|shift| {
+                terms
+                    .iter()
+                    .zip(samples)
+                    .map(|(term, &(_, color))| term / sum * f64::from((color >> shift) & 0xff))
+                    .sum()
+            });
+            pack(channels)
+        }
+    }
+}
+
+/// Average the interpolated curve over a soft window around the middle of the
+/// book. A single evaluation point makes the result step when the sample grid
+/// changes; the window smooths both the sample count and the evaluation
+/// position.
+fn soft_color(samples: &[(f64, u32)]) -> u32 {
+    match samples {
+        [] => 0x00ff_ffff,
+        [(_, color)] => *color,
+        _ => {
+            let mut channels = [0.0f64; 3];
+            let mut total = 0.0;
+            for step in 0..COLOR_WINDOW_STEPS {
+                let offset = step as f64 / (COLOR_WINDOW_STEPS - 1) as f64 * 2.0 - 1.0;
+                let weight = (-(offset * offset) / 2.0).exp();
+                let color = interpolate(samples, 0.5 + offset * COLOR_WINDOW_HALF_WIDTH);
+                for (channel, shift) in channels.iter_mut().zip([16u32, 8, 0]) {
+                    *channel += weight * f64::from((color >> shift) & 0xff);
+                }
+                total += weight;
+            }
+            if total <= 0.0 {
+                return samples[0].1;
+            }
+            pack(channels.map(|channel| channel / total))
+        }
+    }
+}
+
+/// Pack three channel averages into `0x00RRGGBB`, rounding and clamping each
+/// one back to the 8-bit range.
+fn pack(channels: [f64; 3]) -> u32 {
+    channels.into_iter().fold(0, |color, channel| {
+        (color << 8) | channel.round().clamp(0.0, 255.0) as u32
+    })
 }
 
 #[cfg(test)]
@@ -5268,5 +5395,80 @@ mod tests {
             pixels: Vec::new(),
         };
         assert_eq!(sample_page_background(&empty), 0x00ff_ffff);
+    }
+
+    #[test]
+    fn sample_budget_grows_smoothly_and_stays_bounded() {
+        assert_eq!(sample_budget(0), 0.0);
+        assert_eq!(sample_budget(1), 1.0);
+        let mut previous = 0.0;
+        for count in [2, 5, 20, 100, 400, 2_000] {
+            let budget = sample_budget(count);
+            assert!(
+                budget > previous,
+                "budget must grow with the page count: {count}"
+            );
+            assert!(budget <= MAX_SAMPLES);
+            previous = budget;
+        }
+        assert!(sample_budget(2_000) > 9.0);
+    }
+
+    #[test]
+    fn sample_pages_span_the_book_without_duplicates() {
+        assert_eq!(sample_pages(0, 4), Vec::new());
+        assert_eq!(sample_pages(1, 4), vec![(0, 0.5)]);
+
+        let pages = sample_pages(200, 8);
+        assert_eq!(pages.len(), 8);
+        assert!(pages[0].0 < 20);
+        assert!(pages[pages.len() - 1].0 > 180);
+        assert!(pages.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(pages.windows(2).all(|pair| pair[0].1 < pair[1].1));
+    }
+
+    #[test]
+    fn interpolation_reproduces_a_linear_channel_ramp() {
+        // Red rises linearly from 0 to 200. Lagrange interpolation is exact
+        // for linear data, so the middle of the book is 100.
+        let samples = [
+            (0.0, 0x0000_0000),
+            (1.0 / 3.0, 0x0032_0000),
+            (2.0 / 3.0, 0x0096_0000),
+            (1.0, 0x00c8_0000),
+        ];
+        assert_eq!(interpolate(&samples, 0.5), 0x0064_0000);
+        assert_eq!(soft_color(&samples), 0x0064_0000);
+    }
+
+    #[test]
+    fn interpolation_keeps_a_uniform_book_unchanged() {
+        let color = 0x004a_5b6c;
+        let samples = [(0.1, color), (0.35, color), (0.65, color), (0.9, color)];
+        assert_eq!(interpolate(&samples, 0.5), color);
+        assert_eq!(soft_color(&samples), color);
+        assert_eq!(interpolate(&[], 0.5), 0x00ff_ffff);
+        assert_eq!(soft_color(&[(0.5, color)]), color);
+    }
+
+    #[test]
+    fn interpolated_book_color_can_drive_theme_and_palette() {
+        // The sample is independent of both mechanisms, but its result is an
+        // ordinary color: the UI can derive a theme from it, and the optional
+        // eye-comfort palette can then tune that theme.
+        let samples = [
+            (0.05, 0x00f2_e8d5),
+            (0.35, 0x00f4_ead8),
+            (0.65, 0x00f1_e7d4),
+            (0.95, 0x00f3_e9d6),
+        ];
+        let background = soft_color(&samples);
+        let theme = crate::theme::Theme::from_document(background);
+        assert_eq!(theme.window, background);
+
+        let mut config = crate::config::Config::default();
+        config.perfect_palette.enable = true;
+        let palette = crate::palette::tune(theme, config.perfect_palette.options());
+        assert!(!crate::palette::css(&palette).is_empty());
     }
 }

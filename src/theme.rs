@@ -12,9 +12,9 @@
 //! instead: it starts from the HTML default canvas (a white page with dark
 //! text) and is derived once from a background sampled across the whole book,
 //! so the book keeps a single palette even when some pages contain images.
-//! The sampling and interpolation live in `book_color`, which is independent
-//! of this theme and of the optional eye-comfort palette; this module only
-//! consumes the resulting color to derive the UI palette.
+//! The sampling and interpolation live in the document engine, which is
+//! independent of this theme and of the optional eye-comfort palette; this
+//! module only consumes the resulting color to derive the UI palette.
 
 use std::collections::BTreeMap;
 
@@ -150,9 +150,9 @@ impl Theme {
     }
 
     /// Parse a theme and report whether the stylesheet chose any UI color.
-    /// When it did not, the app derives one theme from an isolated
-    /// `book_color` whole-book sample and keeps it for the book; the optional
-    /// palette may later consume the same color.
+    /// When it did not, the app derives one theme from an isolated whole-book
+    /// sample and keeps it for the book; the optional palette may later
+    /// consume the same color.
     pub(crate) fn from_sheet(sheet: &StyleSheet) -> (Self, bool) {
         let overrides = parse_overrides(sheet);
         if overrides.any() {
@@ -1109,5 +1109,12 @@ mod tests {
         assert_eq!(theme.panel, 0x001b_1c1e);
         assert_eq!(theme.accent, 0x0066_aaff);
         assert_eq!(theme.chip_selected, blend(theme.chip, 0x0066_aaff, 0.22));
+    }
+
+    #[test]
+    fn blend_rounds_each_channel() {
+        assert_eq!(blend(0x0010_2030, 0x0030_4050, 0.0), 0x0010_2030);
+        assert_eq!(blend(0x0010_2030, 0x0030_4050, 1.0), 0x0030_4050);
+        assert_eq!(blend(0x0010_2030, 0x0030_4050, 0.5), 0x0020_3040);
     }
 }
