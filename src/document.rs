@@ -56,8 +56,10 @@ const LAYOUT_HEIGHT: f32 = 792.0;
 const LAYOUT_EM: f32 = 12.0;
 /// Line advances up to this many ems at the base layout size are a page's
 /// text rhythm rather than a block gap. See [`line_step_limit`] for how the
-/// limit follows the reader's font size.
-const LINE_STEP_EM: f32 = 3.0;
+/// limit follows the reader's font size. `2 / 0.618` is `2φ` (~3.236): a
+/// line box may be a little looser than three ems without becoming a block
+/// gap.
+const LINE_STEP_EM: f32 = 2.0 / 0.618;
 /// Height used for the second, unpaginated layout that continuous scroll
 /// measures real inter-block spacing from. MuPDF clamps a margin that crosses
 /// a page boundary, so the paginated story loses paragraph and image spacing
@@ -4764,8 +4766,9 @@ mod tests {
     #[test]
     fn large_fonts_keep_the_line_rhythm_guard_tight() {
         // Two 15pt-ink lines 60pt apart. At a 24pt base that is 2.5em; a
-        // linear 3em guard would take it for a line advance and lift the crop
-        // by 20pt, while the sublinear guard still treats it as a block gap.
+        // linearly scaled guard would take it for a line advance and lift the
+        // crop off the text box, while the sublinear guard still treats it as
+        // a block gap.
         let sparse = [
             Rect::new(60.0, 100.0, 400.0, 115.0),
             Rect::new(60.0, 160.0, 400.0, 175.0),
