@@ -1182,52 +1182,17 @@ impl RenderEngine {
             return None;
         }
         // The laid-out story already obeys the document's CSS, including its
-        // line spacing. Measure it from one line to the next rather than
-        // guessing from the root font size.
-        let mut ys: Vec<f32> = lines.iter().map(|rect| rect.y0).collect();
-        ys.sort_by(f32::total_cmp);
-        let mut deltas: Vec<f32> = ys
-            .windows(2)
-            .filter_map(|pair| {
-                let delta = pair[1] - pair[0];
-                (delta > 0.25).then_some(delta)
-            })
-            .collect();
-        deltas.sort_by(f32::total_cmp);
-        let line_height = (!deltas.is_empty()).then(|| deltas[deltas.len() / 2]);
-        let base = line_height.unwrap_or(self.font_size * 1.2);
-        let mid_min = lines
-            .iter()
-            .map(|rect| (rect.y0 + rect.y1) * 0.5)
-            .fold(f32::INFINITY, f32::min);
-        let mid_max = lines
-            .iter()
-            .map(|rect| (rect.y0 + rect.y1) * 0.5)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let ink_top = lines
-            .iter()
-            .map(|rect| rect.y0)
-            .fold(f32::INFINITY, f32::min);
-        let ink_bottom = lines
-            .iter()
-            .map(|rect| rect.y1)
-            .fold(f32::NEG_INFINITY, f32::max);
+        // line spacing, so measure the text extent from the line boxes.
         let bounds = page.bounds().ok()?;
-        // Leading above the first line: half a line from the line-box centre,
-        // but never less than one point above the glyph ink. The smallest
-        // such top across the strip is the simulated page margin, which the
-        // roll removes at every seam. A larger top is a real paragraph or
-        // chapter margin, so it survives.
-        let text_top = if lines.is_empty() {
-            None
-        } else {
-            Some((mid_min - base * 0.5).min(ink_top - 1.0))
-        };
+        let extent = measure_text_extent(&lines, bounds.y0, self.font_size);
+        let text_top = extent.as_ref().map(|extent| extent.top);
+        let line_height = extent.as_ref().and_then(|extent| extent.line_height);
         // Without text, the crop is decided by the images and vector art
         // alone, so start above the page and let those bounds pull it down.
-        let mut top = text_top.unwrap_or(f32::INFINITY);
-        let mut bottom = mid_max + base * 0.5;
-        bottom = bottom.max(ink_bottom + 1.0);
+        let mut top = extent.as_ref().map_or(f32::INFINITY, |extent| extent.top);
+        let mut bottom = extent
+            .as_ref()
+            .map_or(f32::NEG_INFINITY, |extent| extent.bottom);
         for rect in images.iter().chain(&shapes) {
             top = top.min(rect.y0);
             bottom = bottom.max(rect.y1);
@@ -2599,6 +2564,69 @@ fn blit_bitmap(dst: &mut [u32], dst_width: u32, src: &PageBitmap, x: u32, y: u32
         dst[dst_start..dst_start + src_width]
             .copy_from_slice(&src.pixels[src_start..src_start + src_width]);
     }
+}
+
+/// Where one page's text starts and ends vertically.
+struct TextExtent {
+    /// Crop start: above the first line by the leading its line box carries,
+    /// but never above the page.
+    top: f32,
+    /// Crop end: below the last line by the matching half-leading.
+    bottom: f32,
+    /// The document's line rhythm, as far as this page can tell.
+    line_height: Option<f32>,
+}
+
+/// Measure a page's text extent from its line boxes.
+///
+/// A sparse page (a title page, a table, a footnote block) can have only
+/// block gaps between its lines, so its median delta is a margin, not a line
+/// advance. Taking half of that margin as leading would push the crop above
+/// the page and give the page a bogus top. The shared baseline is the minimum
+/// of those tops, so one such page would then make every later seam carry the
+/// page margin as if it were paragraph spacing. Use the smallest plausible
+/// advance instead: it is the page's line rhythm when one exists, and it stays
+/// honest when every gap is a block margin.
+fn measure_text_extent(lines: &[Rect], page_top: f32, font_size: f32) -> Option<TextExtent> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut ys: Vec<f32> = lines.iter().map(|rect| rect.y0).collect();
+    ys.sort_by(f32::total_cmp);
+    let mut deltas: Vec<f32> = ys
+        .windows(2)
+        .filter_map(|pair| {
+            let delta = pair[1] - pair[0];
+            (delta > 0.25).then_some(delta)
+        })
+        .collect();
+    deltas.sort_by(f32::total_cmp);
+    let line_height = (!deltas.is_empty()).then(|| deltas[deltas.len() / 2]);
+    let line_step = deltas
+        .first()
+        .copied()
+        .filter(|step| *step <= font_size * 3.0);
+    let half_leading =
+        |height: f32| line_step.map_or(0.0, |step| ((step - height) * 0.5).clamp(0.0, font_size));
+    let first = lines.iter().min_by(|a, b| a.y0.total_cmp(&b.y0))?;
+    let last = lines.iter().max_by(|a, b| a.y1.total_cmp(&b.y1))?;
+    let ink_height = |line: &Rect| (line.y1 - line.y0).max(0.0);
+    let ink_top = ys[0];
+    let ink_bottom = lines
+        .iter()
+        .map(|rect| rect.y1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    // Leading above the first line: half a line box from the glyph ink, but
+    // never less than one point above the ink and never above the page.
+    let top = (ink_top - half_leading(ink_height(first)))
+        .min(ink_top - 1.0)
+        .max(page_top);
+    let bottom = (ink_bottom + half_leading(ink_height(last))).max(ink_bottom + 1.0);
+    Some(TextExtent {
+        top,
+        bottom,
+        line_height,
+    })
 }
 
 /// Flatten a structured text page into the document's reading order. This is
@@ -4562,11 +4590,14 @@ mod tests {
              p { margin: 0 0 24px 0; text-indent: 2em; }\
              </style></head><body>",
         );
+        // Vary the paragraph lengths so page breaks cannot all land on
+        // paragraph boundaries: the test must see both kinds of seam.
         for i in 0..120 {
-            html.push_str(&format!(
-                "<p>Paragraph {i}. Lorem ipsum dolor sit amet, consectetur adipiscing \
-                 elit, sed do eiusmod tempor incididunt ut labore.</p>"
-            ));
+            html.push_str("<p>");
+            for word in 0..(20 + (i % 5) * 10) {
+                html.push_str(&format!("word{i}_{word} "));
+            }
+            html.push_str("</p>");
         }
         html.push_str("</body></html>");
         std::fs::write(&path, html).unwrap();
@@ -4599,6 +4630,7 @@ mod tests {
         let indented = |line: &TextLine| line.rect.x0 as f32 >= left + 16.0 * scale;
 
         let mut checked_paragraphs = 0;
+        let mut checked_mid = 0;
         for &offset in &strip.page_offsets[1..] {
             let seam = offset as f32;
             let Some(above) = lines.iter().rev().find(|line| line.rect.y1 as f32 <= seam) else {
@@ -4616,6 +4648,7 @@ mod tests {
                      line gap {line_gap:.1}px, margin {margin:.1}px"
                 );
             } else {
+                checked_mid += 1;
                 assert!(
                     gap <= line_gap + margin * 0.5,
                     "mid-paragraph seam {seam} gained a paragraph gap: \
@@ -4627,7 +4660,58 @@ mod tests {
             checked_paragraphs > 0,
             "no seam landed on a paragraph boundary"
         );
+        assert!(
+            checked_mid > 0,
+            "no seam landed mid-paragraph: the regression cannot see the \
+             paragraph-margin leak it guards against"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparse_page_crop_stays_inside_the_page() {
+        // Three lines whose only gaps are block margins, the shape of a
+        // footnote block or a title page. The upper median delta is the last
+        // gap; half of it would put the crop at -14, above the page, and the
+        // shared baseline would then leak the page margin into every seam.
+        let lines = [
+            Rect::new(60.0, 164.4, 400.0, 179.1),
+            Rect::new(60.0, 263.5, 400.0, 278.2),
+            Rect::new(60.0, 635.5, 400.0, 650.2),
+        ];
+        let extent = measure_text_extent(&lines, 0.0, LAYOUT_EM).expect("text extent");
+        assert!(extent.top >= 0.0, "the crop left the page: {}", extent.top);
+        assert!(
+            extent.top > 150.0,
+            "half a block gap lifted the crop to {}",
+            extent.top
+        );
+        assert!(
+            (650.0..=650.0 + LAYOUT_EM).contains(&extent.bottom),
+            "unexpected bottom: {}",
+            extent.bottom
+        );
+    }
+
+    #[test]
+    fn dense_page_keeps_its_half_leading() {
+        // Ten 24pt lines with 15pt of ink: half-leading is 4.5pt, so the crop
+        // starts 4.5pt above the first line's ink and ends the same way below
+        // the last line.
+        let lines: Vec<Rect> = (0..10)
+            .map(|i| {
+                let y = 40.0 + i as f32 * 24.0;
+                Rect::new(60.0, y, 400.0, y + 15.0)
+            })
+            .collect();
+        let extent = measure_text_extent(&lines, 0.0, LAYOUT_EM).expect("text extent");
+        assert!((extent.top - 35.5).abs() < 0.01, "top {}", extent.top);
+        assert!(
+            (extent.bottom - 275.5).abs() < 0.01,
+            "bottom {}",
+            extent.bottom
+        );
+        assert_eq!(extent.line_height, Some(24.0));
     }
 
     #[test]
