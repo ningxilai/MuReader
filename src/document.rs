@@ -54,6 +54,10 @@ const MAX_PIXELS: f32 = 40_000_000.0;
 const LAYOUT_WIDTH: f32 = 612.0;
 const LAYOUT_HEIGHT: f32 = 792.0;
 const LAYOUT_EM: f32 = 12.0;
+/// Line advances up to this many ems at the base layout size are a page's
+/// text rhythm rather than a block gap. See [`line_step_limit`] for how the
+/// limit follows the reader's font size.
+const LINE_STEP_EM: f32 = 3.0;
 /// Height used for the second, unpaginated layout that continuous scroll
 /// measures real inter-block spacing from. MuPDF clamps a margin that crosses
 /// a page boundary, so the paginated story loses paragraph and image spacing
@@ -2577,6 +2581,25 @@ struct TextExtent {
     line_height: Option<f32>,
 }
 
+/// Largest line advance that can still be a page's text rhythm, in layout
+/// points.
+///
+/// A text line's advance scales with the reader's font size, but the gaps a
+/// sparse page is made of -- a chapter break, a table row, a figure caption
+/// block -- are sized against the page and barely move when the font grows. A
+/// limit that grew linearly with the font would loosen at large sizes until
+/// one of those gaps passed for a line advance. Above [`LAYOUT_EM`], follow
+/// the geometric mean of the text scale and the page scale (the square root of
+/// their product), so the limit grows with the font but sublinearly. Below it,
+/// stay proportional to the font: the guard must never get looser than the
+/// tuned base value. At [`LAYOUT_EM`] both branches meet at [`LINE_STEP_EM`]
+/// ems.
+fn line_step_limit(font_size: f32) -> f32 {
+    let text_scale = LINE_STEP_EM * font_size;
+    let page_scale = LINE_STEP_EM * (font_size * LAYOUT_EM).sqrt();
+    text_scale.min(page_scale)
+}
+
 /// Measure a page's text extent from its line boxes.
 ///
 /// A sparse page (a title page, a table, a footnote block) can have only
@@ -2605,7 +2628,7 @@ fn measure_text_extent(lines: &[Rect], page_top: f32, font_size: f32) -> Option<
     let line_step = deltas
         .first()
         .copied()
-        .filter(|step| *step <= font_size * 3.0);
+        .filter(|step| *step <= line_step_limit(font_size));
     let half_leading =
         |height: f32| line_step.map_or(0.0, |step| ((step - height) * 0.5).clamp(0.0, font_size));
     let first = lines.iter().min_by(|a, b| a.y0.total_cmp(&b.y0))?;
@@ -4712,6 +4735,50 @@ mod tests {
             extent.bottom
         );
         assert_eq!(extent.line_height, Some(24.0));
+    }
+
+    #[test]
+    fn line_step_limit_scales_sublinearly_with_the_font() {
+        // At the base layout size the limit is unchanged, so the common case
+        // keeps its tuned value.
+        let base = line_step_limit(LAYOUT_EM);
+        assert!((base - LINE_STEP_EM * LAYOUT_EM).abs() < 0.001);
+        // A larger font raises the limit, but by less than the font itself:
+        // page-sized block gaps must not become line rhythm by growing the
+        // text.
+        let large = line_step_limit(FONT_SIZE_MAX);
+        assert!(large > base, "limit did not grow: {large}");
+        assert!(
+            large < LINE_STEP_EM * FONT_SIZE_MAX,
+            "limit grew linearly: {large}"
+        );
+        // A smaller font keeps the tuned linear limit: the guard must not
+        // loosen as the text shrinks.
+        let small = line_step_limit(FONT_SIZE_MIN);
+        assert!(
+            (small - LINE_STEP_EM * FONT_SIZE_MIN).abs() < 0.001,
+            "limit loosened below the base size: {small}"
+        );
+    }
+
+    #[test]
+    fn large_fonts_keep_the_line_rhythm_guard_tight() {
+        // Two 15pt-ink lines 60pt apart. At a 24pt base that is 2.5em; a
+        // linear 3em guard would take it for a line advance and lift the crop
+        // by 20pt, while the sublinear guard still treats it as a block gap.
+        let sparse = [
+            Rect::new(60.0, 100.0, 400.0, 115.0),
+            Rect::new(60.0, 160.0, 400.0, 175.0),
+        ];
+        let extent = measure_text_extent(&sparse, 0.0, FONT_SIZE_MAX).expect("text extent");
+        assert!((extent.top - 99.0).abs() < 0.01, "top {}", extent.top);
+        // A genuine 1.5em advance at the same font is still honoured.
+        let dense = [
+            Rect::new(60.0, 100.0, 400.0, 115.0),
+            Rect::new(60.0, 136.0, 400.0, 151.0),
+        ];
+        let extent = measure_text_extent(&dense, 0.0, FONT_SIZE_MAX).expect("text extent");
+        assert!((extent.top - 89.5).abs() < 0.01, "top {}", extent.top);
     }
 
     #[test]
