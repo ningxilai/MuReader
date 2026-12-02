@@ -26,6 +26,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use fontdb::Weight;
+
+use crate::geometry::GOLDEN_RATIO_CONJUGATE;
 use mupdf::{
     Colorspace, Context, Document, Matrix, Outline, Pixmap, Point, Quad, Rect, TextBlockContent,
     TextPage, TextPageFlags, WriteMode,
@@ -56,10 +58,9 @@ const LAYOUT_HEIGHT: f32 = 792.0;
 const LAYOUT_EM: f32 = 12.0;
 /// Line advances up to this many ems at the base layout size are a page's
 /// text rhythm rather than a block gap. See [`line_step_limit`] for how the
-/// limit follows the reader's font size. `2 / 0.618` is `2φ` (~3.236): a
-/// line box may be a little looser than three ems without becoming a block
-/// gap.
-const LINE_STEP_EM: f32 = 2.0 / 0.618;
+/// limit follows the reader's font size. `2 / φ⁻¹` is `2φ` (~3.236): a line
+/// box may be a little looser than three ems without becoming a block gap.
+const LINE_STEP_EM: f32 = 2.0 / GOLDEN_RATIO_CONJUGATE;
 /// Height used for the second, unpaginated layout that continuous scroll
 /// measures real inter-block spacing from. MuPDF clamps a margin that crosses
 /// a page boundary, so the paginated story loses paragraph and image spacing

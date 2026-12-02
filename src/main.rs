@@ -34,6 +34,7 @@ mod config;
 mod css;
 mod document;
 mod fonts;
+mod geometry;
 mod gpu;
 mod keymap;
 mod outline_text;
@@ -108,14 +109,14 @@ const OUTLINE_SPRING_OMEGA: f32 = 22.0;
 /// Blank space the selection may pull past the first or last row, as a
 /// fraction of the panel width. It lifts the focused row away from the edge
 /// without turning the panel into a mostly empty column.
-const OUTLINE_EDGE_BLANK_RATIO: f32 = 0.618;
+const OUTLINE_EDGE_BLANK_RATIO: f32 = geometry::GOLDEN_RATIO_CONJUGATE;
 /// Height of the central band the focused row moves through, as a fraction of
 /// the viewport. The row follows the selection inside this band; the list only
 /// scrolls when the row would leave it, so the focus stays put while the text
 /// slides underneath. At the list ends the row stays in the edge blank while
 /// it is used up, then is released into the band. This mirrors conservative
 /// scrolling with a scroll margin.
-const OUTLINE_FOCUS_BAND_RATIO: f32 = 0.618;
+const OUTLINE_FOCUS_BAND_RATIO: f32 = geometry::GOLDEN_RATIO_CONJUGATE;
 /// Base wait before previewing a selected outline page, plus a little per row
 /// of travel. The delay grows with the jump, and the preview is held back
 /// until the outline spring settles, so a held key never queues a page render
